@@ -1,0 +1,32 @@
+[package]
+name = "dropline-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Core protocol, discovery, TLS, and clipboard sync library for Dropline"
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = "1"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+mdns-sd = "0.23"
+qrcode = { version = "0.15", default-features = false }
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+    "process",
+    "fs",
+    "signal",
+] }
+dirs = "7"
+arboard = "3"
+image = { version = "0.25", default-features = false, features = ["png"] }

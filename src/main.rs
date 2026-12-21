@@ -1,0 +1,305 @@
+mod app;
+mod dialogs;
+mod icons;
+mod qr_widget;
+mod theme;
+
+use dropline_core::clipboard::{ClipboardPayload, read_clipboard};
+use dropline_core::config::default_config_dir;
+use dropline_core::identity::render_qr_terminal;
+use dropline_core::node::{DroplineNode, NodeEvent, PendingKind};
+use dropline_core::{detect_local_ipv4, short_fingerprint};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+fn print_help() {
+    println!(
+        "dropline {} - Local-first LAN and Tailscale file drop & clipboard sync
+
+USAGE:
+    dropline                                Launch desktop GUI
+    dropline --daemon                       Run headless receiver & clipboard sync
+    dropline qr                             Print pairing URI and terminal QR code
+    dropline peers                          Discover and list peers (LAN + Tailscale)
+    dropline pair <uri|host[:port]>         Pair with a remote device
+    dropline send <file>... [--to <peer>]   Send one or more files
+    dropline clip [text] [--to <peer>]      Push text or local clipboard
+    dropline open <url> [--to <peer>]       Open http(s) URL on remote device
+    dropline note <text> [--to <peer>]      Push a text note to remote device
+    dropline -h, --help                     Show this help
+    dropline -V, --version                  Show version",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn split_to_flag(args: &[String]) -> (Vec<String>, Option<String>) {
+    let mut rest = Vec::new();
+    let mut to = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--to" && i + 1 < args.len() {
+            to = Some(args[i + 1].clone());
+            i += 2;
+        } else if let Some(val) = args[i].strip_prefix("--to=") {
+            to = Some(val.to_string());
+            i += 1;
+        } else {
+            rest.push(args[i].clone());
+            i += 1;
+        }
+    }
+    (rest, to)
+}
+
+async fn resolve_cli_peer(node: &DroplineNode, target: Option<&str>) -> Result<String, String> {
+    node.refresh_discovery();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    if let Some(q) = target {
+        if let Some(p) = node.find_peer(q).await {
+            return Ok(p.fingerprint);
+        }
+        return Err(format!("peer '{q}' not found"));
+    }
+    let peers = node.list_peers().await;
+    if let Some(p) = peers
+        .iter()
+        .find(|p| p.paired && p.online)
+        .or_else(|| peers.iter().find(|p| p.paired))
+    {
+        Ok(p.fingerprint.clone())
+    } else {
+        Err("no paired peer available (use --to <peer> or pair first)".to_string())
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(first) = args.first().map(String::as_str) {
+        match first {
+            "-h" | "--help" | "help" => {
+                print_help();
+                return;
+            }
+            "-V" | "--version" | "version" => {
+                println!("dropline {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    let rt = match tokio::runtime::Runtime::new() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: failed to start runtime: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let config_dir = default_config_dir();
+
+    match args.first().map(String::as_str) {
+        None => {
+            let (node, cfg) = match rt.block_on(async {
+                let node = DroplineNode::start(config_dir, None, true, true).await?;
+                let cfg = node.config().await;
+                Ok::<_, String>((node, cfg))
+            }) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+            };
+            if let Err(e) = app::run_gui(node.clone(), cfg) {
+                eprintln!("error: GUI exited: {e}");
+                node.shutdown();
+                std::process::exit(1);
+            }
+            node.shutdown();
+        }
+        Some("--daemon" | "daemon") => {
+            if let Err(e) = rt.block_on(run_daemon(config_dir)) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Some(cmd) => {
+            let cmd = cmd.to_string();
+            let rest = args[1..].to_vec();
+            if let Err(e) = rt.block_on(run_cli(config_dir, &cmd, &rest)) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+}
+
+async fn run_daemon(config_dir: PathBuf) -> Result<(), String> {
+    let node = DroplineNode::start(config_dir, None, true, true).await?;
+    println!(
+        "Dropline daemon listening on {} (fp {})",
+        node.local_addr(),
+        short_fingerprint(&node.identity().fingerprint)
+    );
+    let mut rx = node.subscribe();
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                println!("Shutting down…");
+                node.shutdown();
+                break;
+            }
+            ev = rx.recv() => {
+                match ev {
+                    Ok(NodeEvent::IncomingRequest(req)) => {
+                        match req.kind {
+                            PendingKind::Pair => {
+                                println!("Pair request from {} (SAS {}). Use GUI to approve.", req.peer_name, req.sas_code);
+                            }
+                            PendingKind::FileOffer { files, .. } => {
+                                println!("File offer from {} ({} files).", req.peer_name, files.len());
+                            }
+                        }
+                    }
+                    Ok(NodeEvent::ActivityAdded(item)) => {
+                        println!("[{}] {} — {}", item.kind.label(), item.peer_name, item.summary);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn run_cli(config_dir: PathBuf, cmd: &str, args: &[String]) -> Result<(), String> {
+    // CLI commands bind ephemeral port 0 so they can run alongside a running GUI/daemon.
+    let ephemeral = Some(SocketAddr::from(([0, 0, 0, 0], 0)));
+
+    match cmd {
+        "qr" => {
+            let node = DroplineNode::start(config_dir, ephemeral, false, false).await?;
+            let cfg = node.config().await;
+            let ts = dropline_core::discovery::query_tailscale_status()
+                .await
+                .map(|(s, _)| s);
+            let uri = dropline_core::identity::PairingInfo {
+                name: cfg.device_name.clone(),
+                fingerprint: node.identity().fingerprint.clone(),
+                port: cfg.port,
+                lan_ip: detect_local_ipv4(),
+                tailscale_ip: ts.as_ref().and_then(|t| t.ip.clone()),
+                magic_dns: ts.as_ref().and_then(|t| t.magic_dns.clone()),
+            }
+            .to_uri();
+            let qr = render_qr_terminal(&uri)?;
+            println!("Device:      {}", cfg.device_name);
+            println!(
+                "Fingerprint: {}",
+                short_fingerprint(&node.identity().fingerprint)
+            );
+            if let Some(ip) = detect_local_ipv4() {
+                println!("LAN:         {ip}:{}", cfg.port);
+            }
+            if let Some(ip) = ts.as_ref().and_then(|t| t.ip.as_deref()) {
+                println!("Tailscale:   {ip}:{}", cfg.port);
+            }
+            println!("Pair URI:    {uri}\n");
+            print!("{qr}");
+            node.shutdown();
+            Ok(())
+        }
+        "peers" => {
+            let node = DroplineNode::start(config_dir, ephemeral, true, false).await?;
+            node.refresh_discovery();
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let peers = node.list_peers().await;
+            if peers.is_empty() {
+                println!("No peers discovered or paired yet.");
+            } else {
+                for p in peers {
+                    let link = p.primary_link().map(|l| l.label()).unwrap_or("-");
+                    let state = if p.online { "online" } else { "offline" };
+                    let pair = if p.paired { "paired" } else { "nearby" };
+                    println!(
+                        "{:<24} {:<8} {:<9} {:<7} {:<7} {}",
+                        p.name,
+                        p.os.label(),
+                        link,
+                        state,
+                        pair,
+                        short_fingerprint(&p.fingerprint)
+                    );
+                }
+            }
+            node.shutdown();
+            Ok(())
+        }
+        "pair" => {
+            let Some(target) = args.first() else {
+                return Err("usage: dropline pair <uri|host[:port]>".to_string());
+            };
+            let node = DroplineNode::start(config_dir, ephemeral, false, false).await?;
+            let (peer, sas) = node.pair_target(target).await?;
+            println!("Paired with {} (SAS {sas})", peer.name);
+            node.shutdown();
+            Ok(())
+        }
+        "send" => {
+            let (rest, to) = split_to_flag(args);
+            if rest.is_empty() {
+                return Err("usage: dropline send <file>... [--to <peer>]".to_string());
+            }
+            let paths: Vec<PathBuf> = rest.into_iter().map(PathBuf::from).collect();
+            let node = DroplineNode::start(config_dir, ephemeral, true, false).await?;
+            let fp = resolve_cli_peer(&node, to.as_deref()).await?;
+            let saved = node.send_files(&fp, paths).await?;
+            println!("Sent {} file(s).", saved.len());
+            node.shutdown();
+            Ok(())
+        }
+        "clip" => {
+            let (rest, to) = split_to_flag(args);
+            let payload = if rest.is_empty() {
+                read_clipboard().ok_or_else(|| "clipboard is empty".to_string())?
+            } else {
+                ClipboardPayload::Text(rest.join(" "))
+            };
+            let node = DroplineNode::start(config_dir, ephemeral, true, false).await?;
+            let fp = resolve_cli_peer(&node, to.as_deref()).await?;
+            let link = node.send_clipboard(&fp, &payload).await?;
+            println!("Clipboard pushed via {}.", link.label());
+            node.shutdown();
+            Ok(())
+        }
+        "open" => {
+            let (rest, to) = split_to_flag(args);
+            let Some(url) = rest.first() else {
+                return Err("usage: dropline open <url> [--to <peer>]".to_string());
+            };
+            let node = DroplineNode::start(config_dir, ephemeral, true, false).await?;
+            let fp = resolve_cli_peer(&node, to.as_deref()).await?;
+            let link = node.send_url(&fp, url).await?;
+            println!("URL opened on peer via {}.", link.label());
+            node.shutdown();
+            Ok(())
+        }
+        "note" => {
+            let (rest, to) = split_to_flag(args);
+            if rest.is_empty() {
+                return Err("usage: dropline note <text> [--to <peer>]".to_string());
+            }
+            let node = DroplineNode::start(config_dir, ephemeral, true, false).await?;
+            let fp = resolve_cli_peer(&node, to.as_deref()).await?;
+            let link = node.send_note(&fp, &rest.join(" ")).await?;
+            println!("Note pushed via {}.", link.label());
+            node.shutdown();
+            Ok(())
+        }
+        other => Err(format!("unknown command '{other}' (try --help)")),
+    }
+}

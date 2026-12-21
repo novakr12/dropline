@@ -1,0 +1,30 @@
+# Dropline
+
+Fast, local-first cross-device file drop, clipboard sync, and link/note pusher over LAN and Tailscale.
+
+## Features
+
+- **Zero-cloud mutual-TLS 1.3** with pinned self-signed device certificates and 6-digit SAS pairing codes
+- **Dual-path discovery**: automatic mDNS (`_dropline._tcp.local.`) on LAN plus `tailscale status --json` peer probing with automatic LAN-first, Tailscale-fallback routing
+- **Chunked file streaming** with SHA-256 verification, path-traversal protection, and atomic `.part` commits
+- **Clipboard sync** for text and PNG images (`wl-paste`/`wl-copy` on Wayland, `arboard` fallback) with loop prevention
+- **Push URLs & notes** to paired devices (`http://` and `https://` validated)
+- **GUI + CLI + headless daemon** sharing a single binary
+
+## Usage
+
+```bash
+dropline                        # Launch desktop GUI
+dropline --daemon               # Headless receiver & clipboard sync
+dropline qr                     # Show pairing URI and terminal QR code
+dropline peers                  # List paired and discovered peers
+dropline pair <uri|host[:port]> # Pair with a device
+dropline send <files...> [--to <peer>]
+dropline clip [text] [--to <peer>]
+dropline open <url> [--to <peer>]
+dropline note <text> [--to <peer>]
+```
+
+## License
+
+AGPL-3.0-or-later

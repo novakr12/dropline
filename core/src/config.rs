@@ -1,0 +1,174 @@
+use crate::{DEFAULT_PORT, LinkKind, OsKind, PeerEndpoint, atomic_write, default_hostname};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub device_name: String,
+    pub port: u16,
+    pub download_dir: PathBuf,
+    pub auto_accept_paired: bool,
+    pub sync_clipboard: bool,
+    pub sync_clipboard_images_over_tailscale: bool,
+    pub notifications: bool,
+    pub theme: ThemeMode,
+    pub accent_hex: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        let download_dir = dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Dropline");
+        Self {
+            device_name: default_hostname(),
+            port: DEFAULT_PORT,
+            download_dir,
+            auto_accept_paired: true,
+            sync_clipboard: true,
+            sync_clipboard_images_over_tailscale: false,
+            notifications: true,
+            theme: ThemeMode::Dark,
+            accent_hex: "#E4E4E7".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedPeer {
+    pub device_id: String,
+    pub name: String,
+    pub os: OsKind,
+    pub fingerprint: String,
+    pub lan_ip: Option<String>,
+    pub tailscale_ip: Option<String>,
+    pub magic_dns: Option<String>,
+    pub port: u16,
+    pub paired_at_ms: u64,
+}
+
+impl TrustedPeer {
+    pub fn endpoints(&self) -> Vec<PeerEndpoint> {
+        let mut out = Vec::new();
+        if let Some(ip) = self.lan_ip.as_deref().filter(|s| !s.is_empty()) {
+            out.push(PeerEndpoint {
+                host: ip.to_string(),
+                port: self.port,
+                kind: LinkKind::Lan,
+            });
+        }
+        if let Some(ip) = self.tailscale_ip.as_deref().filter(|s| !s.is_empty()) {
+            out.push(PeerEndpoint {
+                host: ip.to_string(),
+                port: self.port,
+                kind: LinkKind::Tailscale,
+            });
+        }
+        if let Some(dns) = self.magic_dns.as_deref().filter(|s| !s.is_empty())
+            && !out.iter().any(|e| e.host == dns)
+        {
+            out.push(PeerEndpoint {
+                host: dns.to_string(),
+                port: self.port,
+                kind: LinkKind::Tailscale,
+            });
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PeerStore {
+    pub peers: Vec<TrustedPeer>,
+}
+
+impl PeerStore {
+    pub fn find_by_fp(&self, fp: &str) -> Option<&TrustedPeer> {
+        self.peers
+            .iter()
+            .find(|p| p.fingerprint.eq_ignore_ascii_case(fp))
+    }
+
+    pub fn find_by_fp_mut(&mut self, fp: &str) -> Option<&mut TrustedPeer> {
+        self.peers
+            .iter_mut()
+            .find(|p| p.fingerprint.eq_ignore_ascii_case(fp))
+    }
+
+    pub fn upsert(&mut self, peer: TrustedPeer) {
+        if let Some(existing) = self.find_by_fp_mut(&peer.fingerprint) {
+            if peer.lan_ip.is_some() {
+                existing.lan_ip = peer.lan_ip;
+            }
+            if peer.tailscale_ip.is_some() {
+                existing.tailscale_ip = peer.tailscale_ip;
+            }
+            if peer.magic_dns.is_some() {
+                existing.magic_dns = peer.magic_dns;
+            }
+            existing.name = peer.name;
+            existing.os = peer.os;
+            existing.port = peer.port;
+            existing.device_id = peer.device_id;
+        } else {
+            self.peers.push(peer);
+        }
+    }
+
+    pub fn remove_by_fp(&mut self, fp: &str) -> bool {
+        let before = self.peers.len();
+        self.peers
+            .retain(|p| !p.fingerprint.eq_ignore_ascii_case(fp));
+        self.peers.len() != before
+    }
+
+    pub fn endpoints_for(&self, peer: &TrustedPeer) -> Vec<PeerEndpoint> {
+        peer.endpoints()
+    }
+}
+
+pub fn default_config_dir() -> PathBuf {
+    dirs::config_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("dropline")
+}
+
+pub fn load_config_from(dir: &Path) -> Config {
+    let path = dir.join("config.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Config::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+pub fn save_config_to(dir: &Path, cfg: &Config) -> Result<(), String> {
+    let path = dir.join("config.json");
+    let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
+    atomic_write(&path, &bytes).map_err(|e| e.to_string())
+}
+
+pub fn load_peers_from(dir: &Path) -> PeerStore {
+    let path = dir.join("peers.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return PeerStore::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+pub fn save_peers_to(dir: &Path, store: &PeerStore) -> Result<(), String> {
+    let path = dir.join("peers.json");
+    let bytes = serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?;
+    atomic_write(&path, &bytes).map_err(|e| e.to_string())
+}

@@ -1,0 +1,367 @@
+pub mod clipboard;
+pub mod config;
+pub mod discovery;
+pub mod identity;
+pub mod node;
+pub mod notify;
+pub mod protocol;
+pub mod tls;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io;
+use std::net::UdpSocket;
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_PORT: u16 = 42420;
+pub const MDNS_SERVICE_TYPE: &str = "_dropline._tcp.local.";
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
+pub const CHUNK_SIZE: usize = 256 * 1024;
+pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OsKind {
+    Linux,
+    Windows,
+    MacOs,
+    Android,
+    #[default]
+    Unknown,
+}
+
+impl OsKind {
+    pub fn detect() -> Self {
+        if cfg!(target_os = "linux") {
+            Self::Linux
+        } else if cfg!(target_os = "windows") {
+            Self::Windows
+        } else if cfg!(target_os = "macos") {
+            Self::MacOs
+        } else if cfg!(target_os = "android") {
+            Self::Android
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Linux => "Linux",
+            Self::Windows => "Windows",
+            Self::MacOs => "macOS",
+            Self::Android => "Android",
+            Self::Unknown => "Device",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linux" => Self::Linux,
+            "windows" => Self::Windows,
+            "macos" | "darwin" => Self::MacOs,
+            "android" => Self::Android,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
+            Self::MacOs => "macos",
+            Self::Android => "android",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LinkKind {
+    Lan,
+    Tailscale,
+    #[default]
+    Direct,
+}
+
+impl LinkKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lan => "LAN",
+            Self::Tailscale => "Tailscale",
+            Self::Direct => "Direct",
+        }
+    }
+
+    pub fn priority(self) -> u8 {
+        match self {
+            Self::Lan => 0,
+            Self::Direct => 1,
+            Self::Tailscale => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerEndpoint {
+    pub host: String,
+    pub port: u16,
+    pub kind: LinkKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoveredPeer {
+    pub device_id: String,
+    pub name: String,
+    pub os: OsKind,
+    pub fingerprint: String,
+    pub endpoints: Vec<PeerEndpoint>,
+    pub paired: bool,
+    pub online: bool,
+    pub last_seen_ms: u64,
+}
+
+impl DiscoveredPeer {
+    pub fn primary_link(&self) -> Option<LinkKind> {
+        self.endpoints
+            .iter()
+            .min_by_key(|e| e.kind.priority())
+            .map(|e| e.kind)
+    }
+
+    pub fn primary_host(&self) -> Option<String> {
+        self.endpoints
+            .iter()
+            .min_by_key(|e| e.kind.priority())
+            .map(|e| format!("{}:{}", e.host, e.port))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    Send,
+    Receive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferProgress {
+    pub transfer_id: String,
+    pub peer_name: String,
+    pub direction: TransferDirection,
+    pub current_file: String,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub finished: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    FileSent,
+    FileReceived,
+    ClipboardSent,
+    ClipboardReceived,
+    UrlSent,
+    UrlReceived,
+    NoteSent,
+    NoteReceived,
+    Paired,
+}
+
+impl ActivityKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FileSent => "Sent",
+            Self::FileReceived => "Received",
+            Self::ClipboardSent => "Clip Out",
+            Self::ClipboardReceived => "Clip In",
+            Self::UrlSent => "Link Out",
+            Self::UrlReceived => "Link In",
+            Self::NoteSent => "Note Out",
+            Self::NoteReceived => "Note In",
+            Self::Paired => "Paired",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityItem {
+    pub id: u64,
+    pub timestamp_ms: u64,
+    pub peer_name: String,
+    pub kind: ActivityKind,
+    pub summary: String,
+    pub detail: String,
+    pub path: Option<PathBuf>,
+}
+
+pub fn default_hostname() -> String {
+    #[cfg(target_os = "linux")]
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "Dropline Device".to_string()
+}
+
+pub fn detect_local_ipv4() -> Option<String> {
+    for target in ["1.1.1.1:80", "8.8.8.8:80"] {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(target).is_ok()
+            && let Ok(addr) = sock.local_addr()
+            && let std::net::IpAddr::V4(ip) = addr.ip()
+            && !ip.is_loopback()
+            && !ip.is_unspecified()
+        {
+            return Some(ip.to_string());
+        }
+    }
+    None
+}
+
+/// Sanitize a relative file path received from a peer to prevent path traversal.
+pub fn sanitize_rel_path(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    let normalized = raw.replace('\\', "/");
+    if normalized.starts_with('/') {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains(':') {
+            return None;
+        }
+        let path = Path::new(part);
+        let mut comps = path.components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(seg)), None) => clean.push(seg),
+            _ => return None,
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        None
+    } else {
+        Some(clean)
+    }
+}
+
+/// Choose a non-colliding destination path inside `base_dir` for `rel`.
+pub fn unique_dest_path(base_dir: &Path, rel: &Path) -> PathBuf {
+    let candidate = base_dir.join(rel);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let parent = candidate.parent().unwrap_or(base_dir);
+    let stem = candidate
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file");
+    let ext = candidate.extension().and_then(|e| e.to_str());
+    for n in 2..10_000u32 {
+        let filename = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
+            _ => format!("{stem} ({n})"),
+        };
+        let next = parent.join(filename);
+        if !next.exists() {
+            return next;
+        }
+    }
+    parent.join(format!("{stem}-{}", unix_now_ms()))
+}
+
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("dropline");
+    let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    bytes_to_hex(&digest)
+}
+
+pub fn bytes_to_hex(bytes: &[u8]) -> String {
+    const LUT: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(LUT[(b >> 4) as usize] as char);
+        out.push(LUT[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub fn short_fingerprint(fp: &str) -> String {
+    let clean: String = fp
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(8)
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if clean.len() == 8 {
+        format!("{}-{}", &clean[0..4], &clean[4..8])
+    } else if clean.is_empty() {
+        "UNKNOWN".to_string()
+    } else {
+        clean
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut idx = 0;
+    while value >= 1024.0 && idx < UNITS.len() - 1 {
+        value /= 1024.0;
+        idx += 1;
+    }
+    if idx == 0 {
+        format!("{bytes} B")
+    } else if value >= 100.0 {
+        format!("{value:.0} {}", UNITS[idx])
+    } else {
+        format!("{value:.1} {}", UNITS[idx])
+    }
+}
+
+pub fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

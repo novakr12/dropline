@@ -1,0 +1,813 @@
+mod background;
+mod client;
+mod server;
+
+use crate::clipboard::ClipboardGuard;
+use crate::config::{
+    Config, PeerStore, load_config_from, load_peers_from, save_config_to, save_peers_to,
+};
+use crate::discovery::{TailscaleSelf, connect_to_endpoints};
+use crate::identity::{DeviceIdentity, PairingInfo, load_or_create_identity};
+use crate::protocol::{Envelope, FileMeta, read_envelope};
+use crate::tls::{build_client_config, build_server_config};
+use crate::{
+    ActivityItem, ActivityKind, DiscoveredPeer, LinkKind, OsKind, PROTOCOL_VERSION, PeerEndpoint,
+    TransferProgress, detect_local_ipv4, unix_now_ms,
+};
+use rustls::{ClientConfig, ServerConfig};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, oneshot, watch};
+use tokio_rustls::client::TlsStream;
+
+const MAX_INBOUND_CONNECTIONS: usize = 32;
+
+#[derive(Debug, Clone)]
+pub enum PendingKind {
+    Pair,
+    FileOffer {
+        transfer_id: String,
+        files: Vec<FileMeta>,
+        total_bytes: u64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingRequest {
+    pub id: u64,
+    pub peer_name: String,
+    pub peer_os: OsKind,
+    pub peer_fp: String,
+    pub sas_code: String,
+    pub kind: PendingKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum NodeEvent {
+    PeersUpdated(Vec<DiscoveredPeer>),
+    IncomingRequest(PendingRequest),
+    RequestResolved(u64),
+    TransferUpdated(TransferProgress),
+    ActivityAdded(ActivityItem),
+    TailscaleUpdated(Option<TailscaleSelf>),
+    StatusNotice(String),
+}
+
+pub(crate) struct SharedState {
+    pub config_dir: PathBuf,
+    pub identity: DeviceIdentity,
+    pub client_cfg: Arc<ClientConfig>,
+    pub server_cfg: Arc<ServerConfig>,
+    pub local_addr: SocketAddr,
+    pub config: RwLock<Config>,
+    pub peers: RwLock<PeerStore>,
+    pub discovered: RwLock<HashMap<String, DiscoveredPeer>>,
+    pub tailscale_self: RwLock<Option<TailscaleSelf>>,
+    pub pending: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
+    pub clipboard_guard: Mutex<ClipboardGuard>,
+    pub conn_semaphore: Arc<Semaphore>,
+    next_id: AtomicU64,
+    events: broadcast::Sender<NodeEvent>,
+    refresh_tx: watch::Sender<u64>,
+    mdns_reload_tx: watch::Sender<u64>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl SharedState {
+    pub(crate) fn next_uid(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn emit(&self, ev: NodeEvent) {
+        let _ = self.events.send(ev);
+    }
+
+    pub(crate) fn emit_activity(
+        &self,
+        peer_name: &str,
+        kind: ActivityKind,
+        summary: String,
+        detail: String,
+        path: Option<PathBuf>,
+    ) {
+        let item = ActivityItem {
+            id: self.next_uid(),
+            timestamp_ms: unix_now_ms(),
+            peer_name: peer_name.to_string(),
+            kind,
+            summary,
+            detail,
+            path,
+        };
+        self.emit(NodeEvent::ActivityAdded(item));
+    }
+
+    pub(crate) fn advertised_lan_ip(&self) -> Option<String> {
+        let ip = self.local_addr.ip();
+        if ip.is_loopback() {
+            Some(ip.to_string())
+        } else {
+            detect_local_ipv4()
+        }
+    }
+
+    /// Advertise the configured listening port for normal nodes so CLI ephemeral
+    /// sockets (`0.0.0.0:0`) don't overwrite the peer's saved port. Loopback test
+    /// nodes (`127.0.0.1:0`) advertise their actual bound ephemeral port.
+    pub(crate) async fn advertised_port(&self) -> u16 {
+        if self.local_addr.ip().is_loopback() {
+            self.local_addr.port()
+        } else {
+            self.config.read().await.port
+        }
+    }
+
+    pub(crate) async fn our_hello(&self) -> Envelope {
+        let cfg = self.config.read().await.clone();
+        let ts = self.tailscale_self.read().await.clone();
+        let port = if self.local_addr.ip().is_loopback() {
+            self.local_addr.port()
+        } else {
+            cfg.port
+        };
+        Envelope::Hello {
+            version: PROTOCOL_VERSION,
+            device_id: self.identity.device_id.clone(),
+            name: cfg.device_name,
+            os: OsKind::detect(),
+            port,
+            lan_ip: self.advertised_lan_ip(),
+            tailscale_ip: ts.as_ref().and_then(|t| t.ip.clone()),
+            magic_dns: ts.and_then(|t| t.magic_dns),
+        }
+    }
+
+    pub(crate) async fn merged_peers(&self) -> Vec<DiscoveredPeer> {
+        let store = self.peers.read().await;
+        let live = self.discovered.read().await;
+        let mut by_fp: HashMap<String, DiscoveredPeer> = HashMap::new();
+
+        for tp in &store.peers {
+            by_fp.insert(
+                tp.fingerprint.to_ascii_lowercase(),
+                DiscoveredPeer {
+                    device_id: tp.device_id.clone(),
+                    name: tp.name.clone(),
+                    os: tp.os,
+                    fingerprint: tp.fingerprint.clone(),
+                    endpoints: tp.endpoints(),
+                    paired: true,
+                    online: false,
+                    last_seen_ms: tp.paired_at_ms,
+                },
+            );
+        }
+
+        for (key, d) in live.iter() {
+            if let Some(existing) = by_fp.get_mut(key) {
+                existing.online = d.online;
+                existing.last_seen_ms = existing.last_seen_ms.max(d.last_seen_ms);
+                existing.name = d.name.clone();
+                existing.os = d.os;
+                for ep in &d.endpoints {
+                    if !existing
+                        .endpoints
+                        .iter()
+                        .any(|e| e.host == ep.host && e.port == ep.port)
+                    {
+                        existing.endpoints.push(ep.clone());
+                    }
+                }
+            } else {
+                by_fp.insert(key.clone(), d.clone());
+            }
+        }
+
+        let mut list: Vec<DiscoveredPeer> = by_fp.into_values().collect();
+        list.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| b.paired.cmp(&a.paired))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        list
+    }
+
+    pub(crate) async fn record_live_peer(
+        &self,
+        device_id: String,
+        name: String,
+        os: OsKind,
+        fingerprint: String,
+        endpoint: PeerEndpoint,
+    ) {
+        let key = fingerprint.to_ascii_lowercase();
+        if key == self.identity.fingerprint.to_ascii_lowercase() {
+            return;
+        }
+        {
+            let mut live = self.discovered.write().await;
+            let now = unix_now_ms();
+            if let Some(entry) = live.get_mut(&key) {
+                entry.name = name;
+                entry.os = os;
+                entry.online = true;
+                entry.last_seen_ms = now;
+                if !entry
+                    .endpoints
+                    .iter()
+                    .any(|e| e.host == endpoint.host && e.port == endpoint.port)
+                {
+                    entry.endpoints.push(endpoint);
+                }
+            } else {
+                let paired = self.peers.read().await.find_by_fp(&key).is_some();
+                live.insert(
+                    key,
+                    DiscoveredPeer {
+                        device_id,
+                        name,
+                        os,
+                        fingerprint,
+                        endpoints: vec![endpoint],
+                        paired,
+                        online: true,
+                        last_seen_ms: now,
+                    },
+                );
+            }
+        }
+        self.emit(NodeEvent::PeersUpdated(self.merged_peers().await));
+    }
+
+    pub(crate) async fn mark_peer_offline_if_stale(&self, fingerprint: &str, max_age_ms: u64) {
+        let key = fingerprint.to_ascii_lowercase();
+        let now = unix_now_ms();
+        let changed = {
+            let mut live = self.discovered.write().await;
+            if let Some(entry) = live.get_mut(&key)
+                && entry.online
+                && now.saturating_sub(entry.last_seen_ms) >= max_age_ms
+            {
+                entry.online = false;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.emit(NodeEvent::PeersUpdated(self.merged_peers().await));
+        }
+    }
+
+    pub(crate) async fn request_user_approval(&self, req: PendingRequest) -> bool {
+        let id = req.id;
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+        self.emit(NodeEvent::IncomingRequest(req));
+        let approved = tokio::time::timeout(Duration::from_secs(60), rx)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+        self.pending.lock().await.remove(&id);
+        self.emit(NodeEvent::RequestResolved(id));
+        approved
+    }
+}
+
+#[derive(Clone)]
+pub struct DroplineNode {
+    pub(crate) inner: Arc<SharedState>,
+}
+
+impl DroplineNode {
+    pub async fn start(
+        config_dir: PathBuf,
+        bind_override: Option<SocketAddr>,
+        enable_discovery: bool,
+        enable_clipboard_watch: bool,
+    ) -> Result<Self, String> {
+        std::fs::create_dir_all(&config_dir).map_err(|e| format!("create config dir: {e}"))?;
+        let identity = load_or_create_identity(&config_dir)?;
+        let config = load_config_from(&config_dir);
+        let peers = load_peers_from(&config_dir);
+        let server_cfg = build_server_config(&identity)?;
+        let client_cfg = build_client_config(&identity)?;
+
+        let bind_addr =
+            bind_override.unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], config.port)));
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .map_err(|e| format!("bind {bind_addr}: {e}"))?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr: {e}"))?;
+
+        let (events, _) = broadcast::channel(128);
+        let (refresh_tx, refresh_rx) = watch::channel(0u64);
+        let (mdns_reload_tx, mdns_reload_rx) = watch::channel(0u64);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let inner = Arc::new(SharedState {
+            config_dir,
+            identity,
+            client_cfg,
+            server_cfg,
+            local_addr,
+            config: RwLock::new(config),
+            peers: RwLock::new(peers),
+            discovered: RwLock::new(HashMap::new()),
+            tailscale_self: RwLock::new(None),
+            pending: Mutex::new(HashMap::new()),
+            clipboard_guard: Mutex::new(ClipboardGuard::default()),
+            conn_semaphore: Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS)),
+            next_id: AtomicU64::new(1),
+            events,
+            refresh_tx,
+            mdns_reload_tx,
+            shutdown_tx,
+        });
+
+        let accept_state = inner.clone();
+        let accept_stop = shutdown_rx.clone();
+        tokio::spawn(async move {
+            server::run_accept_loop(accept_state, listener, accept_stop).await;
+        });
+
+        if enable_discovery {
+            let state = inner.clone();
+            let stop = shutdown_rx.clone();
+            tokio::spawn(async move {
+                background::run_discovery_loop(state, stop, refresh_rx, mdns_reload_rx).await;
+            });
+        }
+
+        if enable_clipboard_watch {
+            let state = inner.clone();
+            let stop = shutdown_rx;
+            tokio::spawn(async move {
+                background::run_clipboard_watcher(state, stop).await;
+            });
+        }
+
+        Ok(Self { inner })
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.inner.local_addr
+    }
+
+    pub fn identity(&self) -> &DeviceIdentity {
+        &self.inner.identity
+    }
+
+    pub async fn config(&self) -> Config {
+        self.inner.config.read().await.clone()
+    }
+
+    pub async fn update_config(&self, cfg: Config) -> Result<(), String> {
+        let (name_changed, port_changed) = {
+            let prev = self.inner.config.read().await;
+            (
+                prev.device_name != cfg.device_name,
+                prev.port != cfg.port && !self.inner.local_addr.ip().is_loopback(),
+            )
+        };
+        save_config_to(&self.inner.config_dir, &cfg)?;
+        *self.inner.config.write().await = cfg;
+        if name_changed {
+            let cur = *self.inner.mdns_reload_tx.borrow();
+            let _ = self.inner.mdns_reload_tx.send(cur.wrapping_add(1));
+        }
+        let msg = if port_changed {
+            "Settings saved (restart to apply port change)"
+        } else {
+            "Settings saved"
+        };
+        self.inner.emit(NodeEvent::StatusNotice(msg.to_string()));
+        Ok(())
+    }
+
+    pub async fn tailscale_self(&self) -> Option<TailscaleSelf> {
+        self.inner.tailscale_self.read().await.clone()
+    }
+
+    pub async fn pairing_uri(&self) -> String {
+        let cfg = self.inner.config.read().await.clone();
+        let ts = self.inner.tailscale_self.read().await.clone();
+        let port = if self.inner.local_addr.ip().is_loopback() {
+            self.inner.local_addr.port()
+        } else {
+            cfg.port
+        };
+        PairingInfo {
+            name: cfg.device_name,
+            fingerprint: self.inner.identity.fingerprint.clone(),
+            port,
+            lan_ip: self.inner.advertised_lan_ip(),
+            tailscale_ip: ts.as_ref().and_then(|t| t.ip.clone()),
+            magic_dns: ts.and_then(|t| t.magic_dns),
+        }
+        .to_uri()
+    }
+
+    pub async fn list_peers(&self) -> Vec<DiscoveredPeer> {
+        self.inner.merged_peers().await
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<NodeEvent> {
+        self.inner.events.subscribe()
+    }
+
+    pub async fn respond_request(&self, id: u64, accept: bool) {
+        if let Some(tx) = self.inner.pending.lock().await.remove(&id) {
+            let _ = tx.send(accept);
+        }
+    }
+
+    pub fn refresh_discovery(&self) {
+        let cur = *self.inner.refresh_tx.borrow();
+        let _ = self.inner.refresh_tx.send(cur.wrapping_add(1));
+    }
+
+    pub async fn unpair(&self, fingerprint: &str) -> Result<(), String> {
+        {
+            let mut store = self.inner.peers.write().await;
+            store.remove_by_fp(fingerprint);
+            save_peers_to(&self.inner.config_dir, &store)?;
+        }
+        {
+            let mut live = self.inner.discovered.write().await;
+            if let Some(p) = live.get_mut(&fingerprint.to_ascii_lowercase()) {
+                p.paired = false;
+            }
+        }
+        self.inner
+            .emit(NodeEvent::PeersUpdated(self.inner.merged_peers().await));
+        Ok(())
+    }
+
+    pub async fn find_peer(&self, query: &str) -> Option<DiscoveredPeer> {
+        let q = query.trim().to_ascii_lowercase();
+        let peers = self.inner.merged_peers().await;
+        peers.into_iter().find(|p| {
+            p.fingerprint.to_ascii_lowercase().starts_with(&q)
+                || p.device_id.to_ascii_lowercase() == q
+                || p.name.to_ascii_lowercase() == q
+                || p.name.to_ascii_lowercase().contains(&q)
+        })
+    }
+
+    pub(crate) async fn resolve_peer_endpoints(
+        &self,
+        peer_fp: &str,
+    ) -> Result<(String, Vec<PeerEndpoint>), String> {
+        let peers = self.inner.merged_peers().await;
+        if let Some(p) = peers
+            .into_iter()
+            .find(|p| p.fingerprint.eq_ignore_ascii_case(peer_fp))
+        {
+            if p.endpoints.is_empty() {
+                return Err(format!("no known address for {}", p.name));
+            }
+            return Ok((p.name, p.endpoints));
+        }
+        Err("peer not found".to_string())
+    }
+
+    pub(crate) async fn connect_verified(
+        &self,
+        peer_fp: &str,
+    ) -> Result<(String, TlsStream<TcpStream>, LinkKind), String> {
+        let (peer_name, endpoints) = self.resolve_peer_endpoints(peer_fp).await?;
+        let (tls, link, actual_fp) =
+            connect_to_endpoints(&endpoints, self.inner.client_cfg.clone()).await?;
+        if !actual_fp.eq_ignore_ascii_case(peer_fp) {
+            return Err("peer certificate fingerprint mismatch".to_string());
+        }
+        Ok((peer_name, tls, link))
+    }
+
+    pub(crate) async fn expect_ack(
+        tls: &mut TlsStream<TcpStream>,
+        op_name: &str,
+    ) -> Result<(), String> {
+        match read_envelope(tls).await? {
+            Envelope::Ack { ok: true, .. } => Ok(()),
+            Envelope::Ack {
+                ok: false, reason, ..
+            } => Err(reason.unwrap_or_else(|| format!("{op_name} rejected"))),
+            _ => Err(format!("unexpected ack for {op_name}")),
+        }
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.inner.shutdown_tx.send(true);
+    }
+}
+
+pub fn parse_host_port(raw: &str, default_port: u16) -> Result<(String, u16), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("host is empty".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or_else(|| "unclosed IPv6 bracket".to_string())?;
+        let port = if let Some(p) = after.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| "invalid port".to_string())?
+        } else {
+            default_port
+        };
+        return Ok((host.to_string(), port));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return Ok((host.to_string(), port));
+    }
+    Ok((trimmed.to_string(), default_port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::sas_code;
+    use crate::notify::validate_open_url;
+    use crate::protocol::{ClipboardKind, write_envelope};
+    use crate::{sanitize_rel_path, sha256_hex, unique_dest_path};
+    use std::path::Path;
+
+    #[test]
+    fn sanitize_rel_path_blocks_traversal() {
+        assert_eq!(sanitize_rel_path("../etc/passwd"), None);
+        assert_eq!(sanitize_rel_path("a/../../b"), None);
+        assert_eq!(sanitize_rel_path("/abs/path.txt"), None);
+        assert_eq!(sanitize_rel_path("C:\\Windows\\system32"), None);
+        assert_eq!(sanitize_rel_path("foo\0bar"), None);
+        assert_eq!(sanitize_rel_path(""), None);
+        assert_eq!(
+            sanitize_rel_path("docs/report.pdf"),
+            Some(PathBuf::from("docs/report.pdf"))
+        );
+        assert_eq!(
+            sanitize_rel_path("notes\\todo.txt"),
+            Some(PathBuf::from("notes/todo.txt"))
+        );
+    }
+
+    #[test]
+    fn sas_code_is_symmetric() {
+        let a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+        let c1 = sas_code(a, b);
+        let c2 = sas_code(b, a);
+        assert_eq!(c1, c2);
+        assert_eq!(c1.len(), 7);
+        assert_eq!(&c1[3..4], " ");
+    }
+
+    #[test]
+    fn pairing_uri_round_trips() {
+        let info = PairingInfo {
+            name: "Fedora Desktop".to_string(),
+            fingerprint: "a".repeat(64),
+            port: 42420,
+            lan_ip: Some("192.168.1.42".to_string()),
+            tailscale_ip: Some("100.107.170.65".to_string()),
+            magic_dns: Some("desktop.tail1234.ts.net".to_string()),
+        };
+        let uri = info.to_uri();
+        assert!(uri.starts_with("dropline://pair?"));
+        let decoded = PairingInfo::from_uri(&uri).expect("decode uri");
+        assert_eq!(decoded, info);
+    }
+
+    #[test]
+    fn url_validation_enforces_http_schemes() {
+        assert!(validate_open_url("https://example.com/a?b=1").is_ok());
+        assert!(validate_open_url("http://localhost:3000").is_ok());
+        assert!(validate_open_url("javascript:alert(1)").is_err());
+        assert!(validate_open_url("file:///etc/passwd").is_err());
+        assert!(validate_open_url("https://example.com\nfoo").is_err());
+    }
+
+    #[test]
+    fn clipboard_guard_suppresses_echo_and_allows_new() {
+        let mut guard = ClipboardGuard::default();
+        guard.record_remote_write("abc".to_string());
+        assert!(!guard.should_broadcast("abc"));
+        std::thread::sleep(Duration::from_millis(260));
+        assert!(!guard.should_broadcast("abc"));
+        assert!(guard.should_broadcast("def"));
+        assert!(!guard.should_broadcast("def"));
+    }
+
+    #[test]
+    fn parse_host_port_handles_ipv4_ipv6_and_defaults() {
+        assert_eq!(
+            parse_host_port("192.168.1.5:5000", 42420).unwrap(),
+            ("192.168.1.5".to_string(), 5000)
+        );
+        assert_eq!(
+            parse_host_port("mybox.local", 42420).unwrap(),
+            ("mybox.local".to_string(), 42420)
+        );
+        assert_eq!(
+            parse_host_port("[::1]:5555", 42420).unwrap(),
+            ("::1".to_string(), 5555)
+        );
+        assert_eq!(
+            parse_host_port("[fe80::1]", 42420).unwrap(),
+            ("fe80::1".to_string(), 42420)
+        );
+        assert!(parse_host_port("", 42420).is_err());
+        assert!(parse_host_port("[::1", 42420).is_err());
+    }
+
+    #[test]
+    fn unique_dest_path_appends_incrementing_suffix() {
+        let dir = temp_dir("unique-dest");
+        let rel = Path::new("report.txt");
+        let first = unique_dest_path(&dir, rel);
+        assert_eq!(first, dir.join("report.txt"));
+        std::fs::write(&first, b"1").unwrap();
+
+        let second = unique_dest_path(&dir, rel);
+        assert_eq!(second, dir.join("report (2).txt"));
+        std::fs::write(&second, b"2").unwrap();
+
+        let third = unique_dest_path(&dir, rel);
+        assert_eq!(third, dir.join("report (3).txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dropline-test-{label}-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn end_to_end_mutual_tls_pair_transfer_note_and_reject_untrusted() {
+        let dir_a = temp_dir("node-a");
+        let dir_b = temp_dir("node-b");
+        let dir_c = temp_dir("node-c");
+        let dl_b = dir_b.join("downloads");
+
+        let node_a = DroplineNode::start(
+            dir_a.clone(),
+            Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            false,
+            false,
+        )
+        .await
+        .expect("start A");
+        let node_b = DroplineNode::start(
+            dir_b.clone(),
+            Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            false,
+            false,
+        )
+        .await
+        .expect("start B");
+        let node_c = DroplineNode::start(
+            dir_c.clone(),
+            Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            false,
+            false,
+        )
+        .await
+        .expect("start C");
+
+        let mut cfg_b = node_b.config().await;
+        cfg_b.download_dir = dl_b.clone();
+        cfg_b.notifications = false;
+        node_b.update_config(cfg_b).await.unwrap();
+
+        let mut rx_b = node_b.subscribe();
+        let node_b_accept = node_b.clone();
+        let accept_task = tokio::spawn(async move {
+            while let Ok(ev) = rx_b.recv().await {
+                if let NodeEvent::IncomingRequest(req) = ev
+                    && matches!(req.kind, PendingKind::Pair)
+                {
+                    node_b_accept.respond_request(req.id, true).await;
+                    return req.sas_code;
+                }
+            }
+            String::new()
+        });
+
+        let target_b = format!("127.0.0.1:{}", node_b.local_addr().port());
+        let (paired_b, sas_a) = node_a.pair_target(&target_b).await.expect("pair A -> B");
+        let sas_b = accept_task.await.unwrap();
+        assert_eq!(sas_a, sas_b);
+        assert_eq!(paired_b.fingerprint, node_b.identity().fingerprint);
+
+        // Prepare two files: small text + 400 KiB binary spanning multiple 256 KiB chunks
+        let f1 = dir_a.join("hello.txt");
+        let f2 = dir_a.join("blob.bin");
+        let f1_bytes = b"dropline test payload".to_vec();
+        let f2_bytes: Vec<u8> = (0..(400 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&f1, &f1_bytes).unwrap();
+        std::fs::write(&f2, &f2_bytes).unwrap();
+
+        let saved = node_a
+            .send_files(&node_b.identity().fingerprint, vec![f1, f2])
+            .await
+            .expect("send files A -> B");
+        assert_eq!(saved.len(), 2);
+        assert_eq!(std::fs::read(&saved[0]).unwrap(), f1_bytes);
+        assert_eq!(std::fs::read(&saved[1]).unwrap(), f2_bytes);
+
+        // Send a note A -> B and verify ActivityAdded
+        let mut rx_b_note = node_b.subscribe();
+        node_a
+            .send_note(&node_b.identity().fingerprint, "hello from node A")
+            .await
+            .expect("send note A -> B");
+        let got_note = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if let Ok(NodeEvent::ActivityAdded(item)) = rx_b_note.recv().await
+                    && item.kind == ActivityKind::NoteReceived
+                {
+                    return item.summary;
+                }
+            }
+        })
+        .await
+        .expect("note event");
+        assert_eq!(got_note, "hello from node A");
+
+        // Untrusted node C tries ClipboardPush & OpenUrl to B -> rejected
+        let (mut tls_c, _, _) = connect_to_endpoints(
+            &[PeerEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: node_b.local_addr().port(),
+                kind: LinkKind::Direct,
+            }],
+            node_c.inner.client_cfg.clone(),
+        )
+        .await
+        .unwrap();
+        let payload = b"evil clip";
+        write_envelope(
+            &mut tls_c,
+            &Envelope::ClipboardPush {
+                kind: ClipboardKind::Text,
+                size: payload.len() as u64,
+                sha256: sha256_hex(payload),
+            },
+        )
+        .await
+        .unwrap();
+        match read_envelope(&mut tls_c).await.unwrap() {
+            Envelope::Ack { ok: false, .. } => {}
+            other => panic!("expected untrusted clipboard rejection, got {other:?}"),
+        }
+
+        let (mut tls_c2, _, _) = connect_to_endpoints(
+            &[PeerEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: node_b.local_addr().port(),
+                kind: LinkKind::Direct,
+            }],
+            node_c.inner.client_cfg.clone(),
+        )
+        .await
+        .unwrap();
+        write_envelope(
+            &mut tls_c2,
+            &Envelope::OpenUrl {
+                url: "https://example.com".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        match read_envelope(&mut tls_c2).await.unwrap() {
+            Envelope::Ack { ok: false, .. } => {}
+            other => panic!("expected untrusted URL rejection, got {other:?}"),
+        }
+
+        node_a.shutdown();
+        node_b.shutdown();
+        node_c.shutdown();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&dir_c);
+    }
+}

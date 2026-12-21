@@ -1,0 +1,34 @@
+[workspace]
+members = [".", "core"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/novakr12/dropline"
+
+[package]
+name = "dropline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Local-first LAN and Tailscale file drop and clipboard sync"
+
+[dependencies]
+dropline-core = { path = "core" }
+iced = { version = "0.14", default-features = false, features = [
+    "tiny-skia",
+    "canvas",
+    "crisp",
+    "image-without-codecs",
+    "tokio",
+    "wayland",
+    "x11",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+resvg = "0.48"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "file_chooser"] }
