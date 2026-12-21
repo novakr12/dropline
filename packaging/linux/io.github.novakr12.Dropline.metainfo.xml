@@ -26,6 +26,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.1" date="2026-12-21">
+      <description>
+        <p>Batch multi-file drag-and-drop events into a single transfer.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-21">
       <description>
         <p>Initial release of Dropline.</p>

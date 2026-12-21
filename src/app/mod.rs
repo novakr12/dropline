@@ -86,6 +86,30 @@ pub enum Message {
     SetThemeMode(ThemeMode),
     SetAccent(String),
     SaveSettings,
+    FlushDroppedFiles(u64),
+}
+
+#[derive(Default)]
+struct DropBatch {
+    paths: Vec<PathBuf>,
+    generation: u64,
+}
+
+impl DropBatch {
+    fn push(&mut self, path: PathBuf) -> u64 {
+        if !self.paths.contains(&path) {
+            self.paths.push(path);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.generation
+    }
+
+    fn take_if_current(&mut self, generation: u64) -> Option<Vec<PathBuf>> {
+        if generation != self.generation || self.paths.is_empty() {
+            return None;
+        }
+        Some(std::mem::take(&mut self.paths))
+    }
 }
 
 pub struct DroplineApp {
@@ -107,6 +131,7 @@ pub struct DroplineApp {
     pub(super) manual_pair_input: String,
     pub(super) quick_text: String,
     pub(super) drag_active: bool,
+    drop_batch: DropBatch,
     pub(super) toast: Option<(String, bool)>,
     pub(super) cfg: Config,
     pub(super) port_input: String,
@@ -140,6 +165,7 @@ impl DroplineApp {
             manual_pair_input: String::new(),
             quick_text: String::new(),
             drag_active: false,
+            drop_batch: DropBatch::default(),
             toast: None,
             cfg: initial_cfg,
             port_input,
@@ -317,7 +343,14 @@ impl DroplineApp {
                 }
                 Event::Window(window::Event::FileDropped(path)) => {
                     self.drag_active = false;
-                    self.send_files_task(vec![path])
+                    let generation = self.drop_batch.push(path);
+                    Task::perform(
+                        async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                            generation
+                        },
+                        Message::FlushDroppedFiles,
+                    )
                 }
                 Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
                     if key == Key::Named(keyboard::key::Named::Escape) {
@@ -346,6 +379,13 @@ impl DroplineApp {
                 Task::none()
             }
             Message::PickFiles => Task::perform(pick_files_dialog(), Message::FilesPicked),
+            Message::FlushDroppedFiles(generation) => {
+                if let Some(paths) = self.drop_batch.take_if_current(generation) {
+                    self.send_files_task(paths)
+                } else {
+                    Task::none()
+                }
+            }
             Message::FilesPicked(paths) => {
                 if paths.is_empty() {
                     return Task::none();
@@ -737,4 +777,33 @@ pub fn run_gui(node: DroplineNode, cfg: Config) -> iced::Result {
         ..window::Settings::default()
     })
     .run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_batch_coalesces_dedups_and_ignores_stale_flushes() {
+        let mut batch = DropBatch::default();
+        let g1 = batch.push(PathBuf::from("/tmp/a.txt"));
+        let g2 = batch.push(PathBuf::from("/tmp/b.txt"));
+        let g3 = batch.push(PathBuf::from("/tmp/a.txt"));
+        assert_ne!(g1, g2);
+        assert_ne!(g2, g3);
+
+        // Stale flushes are ignored and leave all queued paths intact.
+        assert_eq!(batch.take_if_current(g1), None);
+        assert_eq!(batch.take_if_current(g2), None);
+
+        // Current flush returns deduplicated paths in order and clears the batch.
+        assert_eq!(
+            batch.take_if_current(g3),
+            Some(vec![
+                PathBuf::from("/tmp/a.txt"),
+                PathBuf::from("/tmp/b.txt"),
+            ])
+        );
+        assert_eq!(batch.take_if_current(g3), None);
+    }
 }
