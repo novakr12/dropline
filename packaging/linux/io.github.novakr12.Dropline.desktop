@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Dropline
+Comment=Local-first LAN and Tailscale file drop and clipboard sync
+Exec=dropline
+Icon=io.github.novakr12.Dropline
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+Keywords=lan;share;transfer;files;clipboard;tailscale;airdrop;localsend;
+StartupWMClass=io.github.novakr12.Dropline

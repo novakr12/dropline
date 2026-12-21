@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Format, lint, tests and build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install build dependencies
+        run: |
+          sudo grep -rlZ "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -0r sudo rm -f || true
+          sudo apt-get update
+          sudo apt-get install -y build-essential python3 dpkg-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked --release -- -D warnings
+      - run: cargo test --workspace --locked --release
+      - run: cargo build --workspace --release --locked
+      - name: Verify Debian (.deb) and tarball packaging
+        run: |
+          version="$(python3 -c 'import tomllib; d = tomllib.load(open("Cargo.toml", "rb")); v = d.get("package", {}).get("version"); print(v if isinstance(v, str) else d["workspace"]["package"]["version"])')"
+          bash packaging/deb/build-deb.sh "$version" target/release dist/linux
+          bash packaging/linux/build-tarball.sh "$version" target/release dist/linux
+          dpkg-deb --info "dist/linux/dropline_${version}_amd64.deb"
+          dpkg-deb --contents "dist/linux/dropline_${version}_amd64.deb"
+          tar -tzf "dist/linux/dropline-${version}-x86_64-linux.tar.gz" >/dev/null
+          rm -rf dist/linux
+
+  metadata:
+    name: Desktop file, scripts and version consistency
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo grep -rlZ "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -0r sudo rm -f || true
+          sudo apt-get update && sudo apt-get install -y appstream desktop-file-utils
+      - run: desktop-file-validate packaging/linux/io.github.novakr12.Dropline.desktop
+      - run: appstreamcli validate --no-net --explain packaging/linux/io.github.novakr12.Dropline.metainfo.xml
+      - name: Validate packaging scripts and version consistency
+        run: |
+          python3 -m py_compile packaging/aur/render_srcinfo.py
+          bash -n packaging/linux/stage-files.sh packaging/linux/build-tarball.sh \
+            packaging/deb/build-deb.sh packaging/rpm/build-srpm.sh packaging/aur/update-aur.sh
+          version="$(python3 -c 'import tomllib; d = tomllib.load(open("Cargo.toml", "rb")); v = d.get("package", {}).get("version"); print(v if isinstance(v, str) else d["workspace"]["package"]["version"])')"
+          grep -Eq "^Version:[[:space:]]+${version}$" packaging/rpm/dropline.spec
+          grep -q "^pkgver=${version}$" packaging/aur/dropline/PKGBUILD
+          diff -u packaging/aur/dropline/.SRCINFO <(python3 packaging/aur/render_srcinfo.py packaging/aur/dropline/PKGBUILD)
+
+  windows:
+    name: Windows format, lint, tests and build
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked

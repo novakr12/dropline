@@ -1,0 +1,49 @@
+pkgname=dropline
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Local-first LAN and Tailscale file drop and clipboard sync'
+arch=('x86_64' 'aarch64')
+url='https://github.com/novakr12/dropline'
+license=('AGPL-3.0-or-later')
+depends=(
+  'glibc'
+  'gcc-libs'
+  'hicolor-icon-theme'
+)
+optdepends=(
+  'wl-clipboard: Wayland clipboard sync'
+  'xdg-utils: open links and received files'
+  'libnotify: desktop transfer notifications'
+)
+makedepends=('cargo')
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --frozen
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/release/dropline \
+    "$pkgdir/usr/bin/dropline"
+  install -Dm644 packaging/linux/io.github.novakr12.Dropline.desktop \
+    "$pkgdir/usr/share/applications/io.github.novakr12.Dropline.desktop"
+  install -Dm644 packaging/linux/io.github.novakr12.Dropline.metainfo.xml \
+    "$pkgdir/usr/share/metainfo/io.github.novakr12.Dropline.metainfo.xml"
+  install -Dm644 packaging/linux/dropline.service \
+    "$pkgdir/usr/lib/systemd/user/dropline.service"
+  install -Dm644 assets/dropline.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

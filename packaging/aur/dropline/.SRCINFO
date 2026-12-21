@@ -1,0 +1,20 @@
+pkgbase = dropline
+	pkgdesc = Local-first LAN and Tailscale file drop and clipboard sync
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/novakr12/dropline
+	arch = x86_64
+	arch = aarch64
+	license = AGPL-3.0-or-later
+	depends = glibc
+	depends = gcc-libs
+	depends = hicolor-icon-theme
+	makedepends = cargo
+	optdepends = wl-clipboard: Wayland clipboard sync
+	optdepends = xdg-utils: open links and received files
+	optdepends = libnotify: desktop transfer notifications
+	options = !lto
+	source = dropline-0.1.0.tar.gz::https://github.com/novakr12/dropline/archive/refs/tags/v0.1.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = dropline

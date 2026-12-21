@@ -729,6 +729,11 @@ pub fn run_gui(node: DroplineNode, cfg: Config) -> iced::Result {
         position: window::Position::Centered,
         resizable: true,
         icon,
+        #[cfg(target_os = "linux")]
+        platform_specific: window::settings::PlatformSpecific {
+            application_id: "io.github.novakr12.Dropline".to_string(),
+            ..Default::default()
+        },
         ..window::Settings::default()
     })
     .run()
