@@ -1,4 +1,4 @@
-use super::{DroplineNode, NodeEvent, parse_host_port};
+use super::{DroplineNode, NodeEvent, PairProgress, PairStage, SharedState, parse_host_port};
 use crate::clipboard::ClipboardPayload;
 use crate::config::{TrustedPeer, save_peers_to};
 use crate::discovery::connect_to_endpoints;
@@ -15,10 +15,27 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
+struct PairProgressGuard<'a>(&'a SharedState);
+
+impl Drop for PairProgressGuard<'_> {
+    fn drop(&mut self) {
+        self.0.emit(NodeEvent::PairProgress(None));
+    }
+}
+
 impl DroplineNode {
     pub async fn pair_target(&self, target: &str) -> Result<(TrustedPeer, String), String> {
+        self.pair_target_named(target, None).await
+    }
+
+    pub async fn pair_target_named(
+        &self,
+        target: &str,
+        display_name: Option<&str>,
+    ) -> Result<(TrustedPeer, String), String> {
+        let _guard = PairProgressGuard(&self.inner);
         let trimmed = target.trim();
-        let (endpoints, expected_fp) = if trimmed.starts_with("dropline://pair?") {
+        let (endpoints, expected_fp, uri_name) = if trimmed.starts_with("dropline://pair?") {
             let info = PairingInfo::from_uri(trimmed)?;
             let mut eps = Vec::new();
             if let Some(ip) = info.lan_ip {
@@ -42,7 +59,8 @@ impl DroplineNode {
                     kind: LinkKind::Tailscale,
                 });
             }
-            (eps, Some(info.fingerprint))
+            let name = (!info.name.trim().is_empty()).then_some(info.name);
+            (eps, Some(info.fingerprint), name)
         } else {
             let (host, port) = parse_host_port(trimmed, DEFAULT_PORT)?;
             (
@@ -52,8 +70,23 @@ impl DroplineNode {
                     kind: LinkKind::Direct,
                 }],
                 None,
+                None,
             )
         };
+
+        let label = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or(uri_name)
+            .unwrap_or_else(|| trimmed.to_string());
+
+        self.inner.emit(NodeEvent::PairProgress(Some(PairProgress {
+            target: label.clone(),
+            peer_fp: expected_fp.clone(),
+            stage: PairStage::Connecting,
+            sas_code: None,
+        })));
 
         let (mut tls, link, peer_fp) =
             connect_to_endpoints(&endpoints, self.inner.client_cfg.clone()).await?;
@@ -63,6 +96,7 @@ impl DroplineNode {
             return Err("peer certificate fingerprint does not match pairing URI".to_string());
         }
 
+        let code = sas_code(&self.inner.identity.fingerprint, &peer_fp);
         let cfg = self.inner.config.read().await.clone();
         let ts = self.inner.tailscale_self.read().await.clone();
         let req = Envelope::PairRequest {
@@ -75,7 +109,16 @@ impl DroplineNode {
         };
         write_envelope(&mut tls, &req).await?;
 
-        let resp = read_envelope(&mut tls).await?;
+        self.inner.emit(NodeEvent::PairProgress(Some(PairProgress {
+            target: label,
+            peer_fp: Some(peer_fp.clone()),
+            stage: PairStage::WaitingForApproval,
+            sas_code: Some(code.clone()),
+        })));
+
+        let resp = tokio::time::timeout(Duration::from_secs(65), read_envelope(&mut tls))
+            .await
+            .map_err(|_| "pairing timed out waiting for approval".to_string())??;
         let Envelope::PairResponse {
             accepted,
             name,
@@ -120,7 +163,6 @@ impl DroplineNode {
             save_peers_to(&self.inner.config_dir, &store)?;
         }
 
-        let code = sas_code(&self.inner.identity.fingerprint, &peer_fp);
         self.inner.emit_activity(
             &name,
             ActivityKind::Paired,

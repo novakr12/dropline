@@ -2,7 +2,7 @@ use super::{DroplineApp, Message, TAB_BAR_HEIGHT, TAB_BAR_WIDTH, TAB_WIDTH, Tab}
 use crate::qr_widget::QrCanvas;
 use crate::theme::{self, ACCENT_PRESETS, Palette};
 use dropline_core::config::ThemeMode;
-use dropline_core::node::PendingKind;
+use dropline_core::node::{PairStage, PendingKind};
 use dropline_core::{ActivityKind, LinkKind, TransferDirection, format_bytes, short_fingerprint};
 use iced::widget::canvas;
 use iced::widget::{
@@ -27,6 +27,9 @@ impl DroplineApp {
         let mut content = column![header, tab_bar].spacing(12);
         if let Some(banners) = pending_banners {
             content = content.push(banners);
+        }
+        if let Some(pair_banner) = self.view_outgoing_pair(palette) {
+            content = content.push(pair_banner);
         }
         content = content.push(body);
         if let Some((ref msg, is_err)) = self.toast {
@@ -216,6 +219,46 @@ impl DroplineApp {
         Some(col.into())
     }
 
+    fn view_outgoing_pair(&self, palette: Palette) -> Option<Element<'_, Message>> {
+        let p = self.active_pair.as_ref()?;
+        let detail = match p.stage {
+            PairStage::Connecting => "Connecting…",
+            PairStage::WaitingForApproval => "Waiting for approval on the other device",
+        };
+        let badge: Element<'_, Message> = if let Some(ref sas) = p.sas_code {
+            container(text(format!("SAS {sas}")).size(11).color(palette.accent))
+                .padding([4, 8])
+                .style(theme::status_chip(palette, palette.accent))
+                .into()
+        } else {
+            container(text("Connecting…").size(11).color(palette.muted))
+                .padding([4, 8])
+                .style(theme::badge_chip(palette))
+                .into()
+        };
+        Some(
+            container(
+                row![
+                    column![
+                        text(format!("Pairing with {}", p.target))
+                            .size(13)
+                            .color(palette.text),
+                        text(detail).size(11).color(palette.muted),
+                    ]
+                    .width(Length::Fill)
+                    .spacing(2),
+                    badge,
+                ]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            )
+            .padding([10, 12])
+            .width(Length::Fill)
+            .style(theme::banner_box(palette))
+            .into(),
+        )
+    }
+
     fn view_devices(&self, palette: Palette) -> Element<'_, Message> {
         let drop_text = if self.drag_active {
             "Release to send files".to_string()
@@ -284,12 +327,26 @@ impl DroplineApp {
                                 .on_press(Message::UnpairPeer(fp.clone())),
                         );
                 } else {
-                    actions = actions.push(
+                    let pairing_this = self.active_pair.as_ref().is_some_and(|p| {
+                        p.peer_fp
+                            .as_deref()
+                            .is_some_and(|pfp| pfp.eq_ignore_ascii_case(&peer.fingerprint))
+                    });
+                    let btn = if pairing_this {
+                        button(text("Pairing…").size(11))
+                            .padding([4, 10])
+                            .style(theme::subtle_button(palette))
+                    } else if self.active_pair.is_some() {
+                        button(text("Pair").size(11))
+                            .padding([4, 10])
+                            .style(theme::subtle_button(palette))
+                    } else {
                         button(text("Pair").size(11))
                             .padding([4, 10])
                             .style(theme::primary_button(palette))
-                            .on_press(Message::PairWithPeer(fp.clone())),
-                    );
+                            .on_press(Message::PairWithPeer(fp.clone()))
+                    };
+                    actions = actions.push(btn);
                 }
 
                 let card = button(
@@ -589,10 +646,16 @@ impl DroplineApp {
                         .style(theme::text_input_style(palette))
                         .on_input(Message::ManualPairChanged)
                         .on_submit(Message::SubmitManualPair),
-                    button(text("Connect & Pair").size(12))
-                        .padding([6, 12])
-                        .style(theme::subtle_button(palette))
-                        .on_press(Message::SubmitManualPair),
+                    if self.active_pair.is_some() {
+                        button(text("Pairing…").size(12))
+                            .padding([6, 12])
+                            .style(theme::subtle_button(palette))
+                    } else {
+                        button(text("Connect & Pair").size(12))
+                            .padding([6, 12])
+                            .style(theme::subtle_button(palette))
+                            .on_press(Message::SubmitManualPair)
+                    },
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),

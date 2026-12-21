@@ -47,11 +47,26 @@ pub struct PendingRequest {
     pub kind: PendingKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairStage {
+    Connecting,
+    WaitingForApproval,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairProgress {
+    pub target: String,
+    pub peer_fp: Option<String>,
+    pub stage: PairStage,
+    pub sas_code: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub enum NodeEvent {
     PeersUpdated(Vec<DiscoveredPeer>),
     IncomingRequest(PendingRequest),
     RequestResolved(u64),
+    PairProgress(Option<PairProgress>),
     TransferUpdated(TransferProgress),
     ActivityAdded(ActivityItem),
     TailscaleUpdated(Option<TailscaleSelf>),
@@ -712,11 +727,39 @@ mod tests {
             String::new()
         });
 
+        let mut rx_a_progress = node_a.subscribe();
+        let progress_task = tokio::spawn(async move {
+            let mut events = Vec::new();
+            while let Ok(ev) = rx_a_progress.recv().await {
+                if let NodeEvent::PairProgress(p) = ev {
+                    let is_done = p.is_none();
+                    events.push(p);
+                    if is_done {
+                        break;
+                    }
+                }
+            }
+            events
+        });
+
         let target_b = format!("127.0.0.1:{}", node_b.local_addr().port());
         let (paired_b, sas_a) = node_a.pair_target(&target_b).await.expect("pair A -> B");
         let sas_b = accept_task.await.unwrap();
+        let pair_events = tokio::time::timeout(Duration::from_secs(3), progress_task)
+            .await
+            .expect("pair progress events")
+            .unwrap();
         assert_eq!(sas_a, sas_b);
         assert_eq!(paired_b.fingerprint, node_b.identity().fingerprint);
+        assert!(pair_events.iter().any(|e| matches!(
+            e,
+            Some(p) if p.stage == PairStage::Connecting
+        )));
+        assert!(pair_events.iter().any(|e| matches!(
+            e,
+            Some(p) if p.stage == PairStage::WaitingForApproval && p.sas_code.as_deref() == Some(sas_a.as_str())
+        )));
+        assert_eq!(pair_events.last(), Some(&None));
 
         // Prepare two files: small text + 400 KiB binary spanning multiple 256 KiB chunks
         let f1 = dir_a.join("hello.txt");

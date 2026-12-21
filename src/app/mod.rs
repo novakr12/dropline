@@ -7,7 +7,7 @@ use dropline_core::clipboard::{ClipboardPayload, read_clipboard, write_clipboard
 use dropline_core::config::{Config, ThemeMode};
 use dropline_core::discovery::TailscaleSelf;
 use dropline_core::identity::qr_matrix;
-use dropline_core::node::{DroplineNode, NodeEvent, PendingRequest};
+use dropline_core::node::{DroplineNode, NodeEvent, PairProgress, PairStage, PendingRequest};
 use dropline_core::notify::{open_path_in_file_manager, validate_open_url};
 use dropline_core::{ActivityItem, DiscoveredPeer, TransferProgress, detect_local_ipv4};
 use iced::event::{self, Event, Status};
@@ -121,6 +121,7 @@ pub struct DroplineApp {
     pub(super) peers: Vec<DiscoveredPeer>,
     pub(super) selected_fp: Option<String>,
     pub(super) pending: Vec<PendingRequest>,
+    pub(super) active_pair: Option<PairProgress>,
     pub(super) active_transfer: Option<TransferProgress>,
     pub(super) activity: Vec<ActivityItem>,
     pub(super) tailscale_self: Option<TailscaleSelf>,
@@ -155,6 +156,7 @@ impl DroplineApp {
             peers: Vec::new(),
             selected_fp: None,
             pending: Vec::new(),
+            active_pair: None,
             active_transfer: None,
             activity: Vec::new(),
             tailscale_self: None,
@@ -289,6 +291,10 @@ impl DroplineApp {
                 }
                 NodeEvent::RequestResolved(id) => {
                     self.pending.retain(|r| r.id != id);
+                    Task::none()
+                }
+                NodeEvent::PairProgress(progress) => {
+                    self.active_pair = progress;
                     Task::none()
                 }
                 NodeEvent::TransferUpdated(prog) => {
@@ -426,6 +432,9 @@ impl DroplineApp {
                 )
             }
             Message::PairWithPeer(fp) => {
+                if self.active_pair.is_some() {
+                    return Task::none();
+                }
                 let Some(peer) = self
                     .peers
                     .iter()
@@ -437,10 +446,18 @@ impl DroplineApp {
                     self.set_toast("Peer has no reachable address", true);
                     return Task::none();
                 };
+                let peer_name = peer.name.clone();
+                self.active_pair = Some(PairProgress {
+                    target: peer_name.clone(),
+                    peer_fp: Some(fp),
+                    stage: PairStage::Connecting,
+                    sas_code: None,
+                });
                 let node = self.node.clone();
                 Task::perform(
                     async move {
-                        let (trusted, code) = node.pair_target(&target).await?;
+                        let (trusted, code) =
+                            node.pair_target_named(&target, Some(&peer_name)).await?;
                         Ok(format!("Paired with {} (SAS {code})", trusted.name))
                     },
                     Message::ActionDone,
@@ -461,11 +478,20 @@ impl DroplineApp {
                 Task::none()
             }
             Message::SubmitManualPair => {
+                if self.active_pair.is_some() {
+                    return Task::none();
+                }
                 let target = self.manual_pair_input.trim().to_string();
                 if target.is_empty() {
                     return Task::none();
                 }
                 self.manual_pair_input.clear();
+                self.active_pair = Some(PairProgress {
+                    target: target.clone(),
+                    peer_fp: None,
+                    stage: PairStage::Connecting,
+                    sas_code: None,
+                });
                 let node = self.node.clone();
                 Task::perform(
                     async move {
