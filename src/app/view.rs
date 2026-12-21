@@ -1,14 +1,34 @@
 use super::{DroplineApp, Message, TAB_BAR_HEIGHT, TAB_BAR_WIDTH, TAB_WIDTH, Tab};
-use crate::qr_widget::QrCanvas;
 use crate::theme::{self, ACCENT_PRESETS, Palette};
 use dropline_core::config::ThemeMode;
 use dropline_core::node::{PairStage, PendingKind};
 use dropline_core::{ActivityKind, LinkKind, TransferDirection, format_bytes, short_fingerprint};
-use iced::widget::canvas;
+use iced::font::{self, Font};
 use iced::widget::{
-    Space, button, checkbox, column, container, row, scrollable, stack, text, text_input,
+    Space, button, checkbox, column, container, image, row, scrollable, stack, text, text_input,
 };
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, ContentFit, Element, Length, Padding};
+
+fn semibold() -> Font {
+    Font {
+        weight: font::Weight::Semibold,
+        ..Font::DEFAULT
+    }
+}
+
+fn medium() -> Font {
+    Font {
+        weight: font::Weight::Medium,
+        ..Font::DEFAULT
+    }
+}
+
+fn rule<'a>(palette: Palette) -> Element<'a, Message> {
+    container(Space::new().height(1))
+        .width(Length::Fill)
+        .style(theme::divider_bar(palette))
+        .into()
+}
 
 impl DroplineApp {
     pub fn view(&self) -> Element<'_, Message> {
@@ -56,12 +76,13 @@ impl DroplineApp {
             content = content.push(toast_bar);
         }
 
+        content = content.push(rule(palette));
         content = content.push(self.view_footer(palette));
 
         container(content)
             .width(Length::Fill)
             .height(Length::Fill)
-            .padding([16, 18])
+            .padding([16, 20])
             .style(theme::window_frame(palette))
             .into()
     }
@@ -73,32 +94,50 @@ impl DroplineApp {
                     .size(11)
                     .color(palette.success),
             )
-            .padding([3, 8])
+            .padding([4, 9])
             .style(theme::status_chip(palette, palette.success))
             .into(),
             _ => container(text("LAN Only").size(11).color(palette.muted))
-                .padding([3, 8])
+                .padding([4, 9])
                 .style(theme::badge_chip(palette))
                 .into(),
         };
 
+        let version_badge = container(
+            container(
+                text(format!("v{}", env!("CARGO_PKG_VERSION")))
+                    .size(10)
+                    .line_height(1.0),
+            )
+            .padding([2, 6])
+            .style(theme::badge_chip(palette)),
+        )
+        .padding(Padding {
+            top: 1.0,
+            right: 0.0,
+            bottom: 0.0,
+            left: 0.0,
+        });
+
         row![
             column![
                 row![
-                    text("Dropline").size(19).color(palette.text),
-                    container(text(format!("v{}", env!("CARGO_PKG_VERSION"))).size(10))
-                        .padding([2, 6])
-                        .style(theme::badge_chip(palette)),
+                    text("Dropline")
+                        .size(18)
+                        .line_height(1.0)
+                        .font(semibold())
+                        .color(palette.text),
+                    version_badge,
                 ]
-                .spacing(8)
+                .spacing(7)
                 .align_y(Alignment::Center),
                 text(&self.cfg.device_name).size(11).color(palette.muted),
             ]
-            .spacing(2),
+            .spacing(3),
             Space::new().width(Length::Fill),
             ts_chip,
             button(text("Refresh").size(12))
-                .padding([6, 11])
+                .padding([5, 11])
                 .style(theme::subtle_button(palette))
                 .on_press(Message::Refresh),
         ]
@@ -120,11 +159,15 @@ impl DroplineApp {
             let active = self.tab == tab;
             btn_row = btn_row.push(
                 button(
-                    container(text(label).size(12))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .center_x(Length::Fill)
-                        .center_y(Length::Fill),
+                    container(text(label).size(12).font(if active {
+                        medium()
+                    } else {
+                        Font::DEFAULT
+                    }))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill),
                 )
                 .width(Length::Fixed(TAB_WIDTH))
                 .height(Length::Fixed(TAB_BAR_HEIGHT))
@@ -146,7 +189,7 @@ impl DroplineApp {
         .height(Length::Fixed(TAB_BAR_HEIGHT))
         .align_y(Alignment::Center);
 
-        let bar = container(stack![pill_layer, btn_row])
+        let bar = container(stack![pill_layer, btn_row].clip(true))
             .width(Length::Fixed(TAB_BAR_WIDTH))
             .height(Length::Fixed(TAB_BAR_HEIGHT))
             .style(theme::tab_bar_box(palette));
@@ -353,7 +396,10 @@ impl DroplineApp {
                     row![
                         column![
                             row![
-                                text(&peer.name).size(13).color(palette.text),
+                                text(&peer.name)
+                                    .size(13)
+                                    .font(semibold())
+                                    .color(palette.text),
                                 container(text(peer.os.label()).size(10))
                                     .padding([2, 6])
                                     .style(theme::badge_chip(palette)),
@@ -519,11 +565,15 @@ impl DroplineApp {
 
     fn view_activity(&self, palette: Palette) -> Element<'_, Message> {
         if self.activity.is_empty() {
-            return container(text("No activity yet").size(13).color(palette.muted))
-                .padding([16, 14])
-                .width(Length::Fill)
-                .style(theme::card_box(palette))
-                .into();
+            return scrollable(
+                container(text("No activity yet").size(13).color(palette.muted))
+                    .padding([16, 14])
+                    .width(Length::Fill)
+                    .style(theme::card_box(palette)),
+            )
+            .height(Length::Fill)
+            .style(theme::scrollable_style(palette))
+            .into();
         }
 
         let mut list = column![].spacing(6);
@@ -589,11 +639,20 @@ impl DroplineApp {
     }
 
     fn view_pair_and_settings(&self, palette: Palette) -> Element<'_, Message> {
-        let qr_widget: Element<'_, Message> = if let Some((w, ref bits)) = self.qr_data {
-            canvas::Canvas::new(QrCanvas::new(w, bits.clone(), &self.qr_cache))
-                .width(Length::Fixed(138.0))
-                .height(Length::Fixed(138.0))
-                .into()
+        let qr_widget: Element<'_, Message> = if let Some(ref handle) = self.qr_image {
+            container(
+                image(handle.clone())
+                    .width(Length::Fixed(126.0))
+                    .height(Length::Fixed(126.0))
+                    .content_fit(ContentFit::Contain)
+                    .filter_method(image::FilterMethod::Nearest),
+            )
+            .width(Length::Fixed(138.0))
+            .height(Length::Fixed(138.0))
+            .center_x(Length::Fixed(138.0))
+            .center_y(Length::Fixed(138.0))
+            .style(theme::qr_card_box())
+            .into()
         } else {
             container(text("QR unavailable").size(11).color(palette.muted))
                 .width(Length::Fixed(138.0))
@@ -616,7 +675,10 @@ impl DroplineApp {
                 row![
                     qr_widget,
                     column![
-                        text("Pair this device").size(14).color(palette.text),
+                        text("Pair this device")
+                            .size(14)
+                            .font(semibold())
+                            .color(palette.text),
                         text(format!(
                             "Fingerprint: {}",
                             short_fingerprint(&self.node.identity().fingerprint)
@@ -688,7 +750,10 @@ impl DroplineApp {
 
         let settings_card = container(
             column![
-                text("Settings").size(14).color(palette.text),
+                text("Settings")
+                    .size(14)
+                    .font(semibold())
+                    .color(palette.text),
                 row![
                     column![
                         text("Device Name").size(11).color(palette.muted),

@@ -101,9 +101,9 @@ pub fn resolve_theme(mode: ThemeMode, accent_hex: &str) -> (Theme, Palette) {
             input_bg: Color::from_rgb8(0x1C, 0x1C, 0x21),
             row_hover: Color::from_rgba8(0xFF, 0xFF, 0xFF, 0.05),
             row_selected: with_alpha(accent, 0.12),
-            badge_bg: Color::from_rgba8(0xFF, 0xFF, 0xFF, 0.065),
-            border: Color::from_rgba8(0xFF, 0xFF, 0xFF, 0.11),
-            divider: Color::from_rgba8(0xFF, 0xFF, 0xFF, 0.07),
+            badge_bg: Color::from_rgba8(0xFF, 0xFF, 0xFF, 0.055),
+            border: Color::from_rgba8(0xFF, 0xFF, 0xFF, 0.09),
+            divider: Color::from_rgba8(0xFF, 0xFF, 0xFF, 0.06),
             text: Color::from_rgb8(0xF3, 0xF4, 0xF6),
             muted: Color::from_rgb8(0x93, 0x93, 0x9E),
             accent,
@@ -229,13 +229,20 @@ pub fn banner_box(palette: Palette) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+pub fn divider_bar(palette: Palette) -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(palette.divider)),
+        ..Default::default()
+    }
+}
+
 pub fn badge_chip(palette: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(palette.badge_bg)),
         border: Border {
-            color: palette.border,
+            color: palette.divider,
             width: 1.0,
-            radius: Radius::from(6.0),
+            radius: Radius::from(5.0),
         },
         shadow: Shadow::default(),
         text_color: Some(palette.muted),
@@ -245,9 +252,9 @@ pub fn badge_chip(palette: Palette) -> impl Fn(&Theme) -> container::Style {
 
 pub fn status_chip(_palette: Palette, color: Color) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(with_alpha(color, 0.14))),
+        background: Some(Background::Color(with_alpha(color, 0.12))),
         border: Border {
-            color: with_alpha(color, 0.38),
+            color: with_alpha(color, 0.28),
             width: 1.0,
             radius: Radius::from(6.0),
         },
@@ -275,9 +282,9 @@ pub fn tab_bar_box(palette: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(Background::Color(palette.panel_bg)),
         border: Border {
-            color: palette.border,
+            color: palette.divider,
             width: 1.0,
-            radius: Radius::from(9.0),
+            radius: Radius::from(8.0),
         },
         shadow: Shadow::default(),
         text_color: Some(palette.muted),
@@ -287,11 +294,25 @@ pub fn tab_bar_box(palette: Palette) -> impl Fn(&Theme) -> container::Style {
 
 pub fn tab_pill_box(palette: Palette) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(palette.accent)),
+        background: Some(Background::Color(palette.accent_soft)),
+        border: Border {
+            color: with_alpha(palette.accent, 0.38),
+            width: 1.0,
+            radius: Radius::from(6.0),
+        },
+        shadow: Shadow::default(),
+        text_color: None,
+        snap: true,
+    }
+}
+
+pub fn qr_card_box() -> impl Fn(&Theme) -> container::Style {
+    move |_| container::Style {
+        background: Some(Background::Color(Color::WHITE)),
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: Radius::from(6.0),
+            radius: Radius::from(10.0),
         },
         shadow: Shadow::default(),
         text_color: None,
@@ -373,9 +394,7 @@ pub fn ghost_tab_button(
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| button::Style {
         background: None,
-        text_color: if active {
-            palette.on_accent
-        } else if matches!(status, button::Status::Hovered) {
+        text_color: if active || matches!(status, button::Status::Hovered) {
             palette.text
         } else {
             palette.muted

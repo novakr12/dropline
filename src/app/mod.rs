@@ -2,6 +2,7 @@ mod view;
 
 use crate::dialogs::{pick_files_dialog, pick_folder_dialog};
 use crate::icons::load_window_icon;
+use crate::qr_widget::render_qr_handle;
 use crate::theme::{self, Palette};
 use dropline_core::clipboard::{ClipboardPayload, read_clipboard, write_clipboard};
 use dropline_core::config::{Config, ThemeMode};
@@ -13,16 +14,15 @@ use dropline_core::{ActivityItem, DiscoveredPeer, TransferProgress, detect_local
 use iced::event::{self, Event, Status};
 use iced::futures::{SinkExt, Stream};
 use iced::keyboard::{self, Key, Modifiers};
-use iced::widget::canvas;
+use iced::widget::image;
 use iced::{Size, Subscription, Task, Theme, window};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::broadcast::error::RecvError;
 
-pub(super) const TAB_BAR_WIDTH: f32 = 342.0;
-pub(super) const TAB_WIDTH: f32 = 114.0;
-pub(super) const TAB_BAR_HEIGHT: f32 = 34.0;
+pub(super) const TAB_BAR_WIDTH: f32 = 336.0;
+pub(super) const TAB_WIDTH: f32 = 112.0;
+pub(super) const TAB_BAR_HEIGHT: f32 = 32.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -126,8 +126,7 @@ pub struct DroplineApp {
     pub(super) activity: Vec<ActivityItem>,
     pub(super) tailscale_self: Option<TailscaleSelf>,
     pub(super) pairing_uri: String,
-    pub(super) qr_data: Option<(usize, Arc<Vec<bool>>)>,
-    pub(super) qr_cache: canvas::Cache,
+    pub(super) qr_image: Option<image::Handle>,
     pub(super) lan_ip: Option<String>,
     pub(super) manual_pair_input: String,
     pub(super) quick_text: String,
@@ -161,8 +160,7 @@ impl DroplineApp {
             activity: Vec::new(),
             tailscale_self: None,
             pairing_uri: String::new(),
-            qr_data: None,
-            qr_cache: canvas::Cache::default(),
+            qr_image: None,
             lan_ip: detect_local_ipv4(),
             manual_pair_input: String::new(),
             quick_text: String::new(),
@@ -202,7 +200,7 @@ impl DroplineApp {
     }
 
     fn is_animating(&self) -> bool {
-        (self.tab_pos - self.tab_target).abs() > 0.002
+        (self.tab_pos - self.tab_target).abs() * TAB_WIDTH > 0.5
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, is_error: bool) {
@@ -222,14 +220,13 @@ impl DroplineApp {
             return;
         }
         self.pairing_uri = uri;
-        self.qr_data = if self.pairing_uri.is_empty() {
+        self.qr_image = if self.pairing_uri.is_empty() {
             None
         } else {
             qr_matrix(&self.pairing_uri)
                 .ok()
-                .map(|(w, bits)| (w, Arc::new(bits)))
+                .and_then(|(w, bits)| render_qr_handle(w, &bits, 256))
         };
-        self.qr_cache.clear();
     }
 
     pub(super) fn selected_peer(&self) -> Option<&DiscoveredPeer> {
@@ -316,10 +313,13 @@ impl DroplineApp {
                 }
             },
             Message::SelectTab(tab) | Message::ShortcutTab(tab) => {
+                if self.tab == tab {
+                    return Task::none();
+                }
                 self.tab = tab;
                 self.tab_target = tab.index() as f32;
                 self.last_frame = Some(Instant::now());
-                if tab == Tab::Pair {
+                if tab == Tab::Pair && self.pairing_uri.is_empty() {
                     return self.refresh_uri_task();
                 }
                 Task::none()
@@ -330,9 +330,9 @@ impl DroplineApp {
                     .map(|prev| (now - prev).as_secs_f32().clamp(0.0, 0.05))
                     .unwrap_or(1.0 / 60.0);
                 self.last_frame = Some(now);
-                let alpha = 1.0 - (-dt * 24.0).exp();
+                let alpha = 1.0 - (-dt * 32.0).exp();
                 self.tab_pos += (self.tab_target - self.tab_pos) * alpha;
-                if (self.tab_pos - self.tab_target).abs() <= 0.002 {
+                if (self.tab_pos - self.tab_target).abs() * TAB_WIDTH <= 0.5 {
                     self.tab_pos = self.tab_target;
                     self.last_frame = None;
                 }

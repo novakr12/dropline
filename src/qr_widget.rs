@@ -1,67 +1,54 @@
-use iced::mouse::Cursor;
-use iced::widget::canvas::{Cache, Frame, Geometry, Path, Program};
-use iced::{Color, Point, Rectangle, Renderer, Size, Theme};
-use std::sync::Arc;
+use iced::widget::image;
 
-/// Pure-vector cached QR code widget (uses `fill_rectangle` only — never `draw_image`).
-pub struct QrCanvas<'a> {
-    width: usize,
-    bits: Arc<Vec<bool>>,
-    cache: &'a Cache,
-}
-
-impl<'a> QrCanvas<'a> {
-    pub fn new(width: usize, bits: Arc<Vec<bool>>, cache: &'a Cache) -> Self {
-        Self { width, bits, cache }
+/// Pre-rasterize a QR module matrix into a crisp RGBA `image::Handle`
+/// with exact integer module scaling and a quiet zone.
+pub fn render_qr_handle(width: usize, bits: &[bool], target_px: u32) -> Option<image::Handle> {
+    if width == 0 || target_px == 0 || bits.len() < width * width {
+        return None;
     }
+
+    let quiet = 2usize;
+    let total = width + quiet * 2;
+    let cell = (target_px as usize / total).max(1);
+    let img_px = total * cell;
+    let stride = img_px * 4;
+    let mut rgba = vec![0xFFu8; stride * img_px];
+    let ink = [0x12u8, 0x12, 0x15, 0xFF];
+
+    for y in 0..width {
+        for x in 0..width {
+            if !bits[y * width + x] {
+                continue;
+            }
+            let py_start = (y + quiet) * cell;
+            let px_start = (x + quiet) * cell;
+            for dy in 0..cell {
+                let row_off = (py_start + dy) * stride;
+                for dx in 0..cell {
+                    let off = row_off + (px_start + dx) * 4;
+                    rgba[off..off + 4].copy_from_slice(&ink);
+                }
+            }
+        }
+    }
+
+    Some(image::Handle::from_rgba(img_px as u32, img_px as u32, rgba))
 }
 
-impl<Message> Program<Message> for QrCanvas<'_> {
-    type State = ();
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: Cursor,
-    ) -> Vec<Geometry> {
-        let geom = self
-            .cache
-            .draw(renderer, bounds.size(), |frame: &mut Frame| {
-                let bg = Path::rounded_rectangle(Point::ORIGIN, bounds.size(), 10.0.into());
-                frame.fill(&bg, Color::WHITE);
+    #[test]
+    fn rejects_empty_or_short_qr_matrices() {
+        assert!(render_qr_handle(0, &[], 256).is_none());
+        assert!(render_qr_handle(4, &[true; 8], 256).is_none());
+        assert!(render_qr_handle(4, &[true; 16], 0).is_none());
+    }
 
-                if self.width == 0 || self.bits.len() < self.width * self.width {
-                    return;
-                }
-
-                let quiet = 3.0_f32;
-                let total_cells = self.width as f32 + quiet * 2.0;
-                let cell = (bounds.width.min(bounds.height) / total_cells)
-                    .floor()
-                    .max(1.0);
-                let draw_span = cell * total_cells;
-                let ox = ((bounds.width - draw_span) * 0.5).floor();
-                let oy = ((bounds.height - draw_span) * 0.5).floor();
-                let ink = Color::from_rgb8(0x12, 0x12, 0x15);
-
-                for y in 0..self.width {
-                    for x in 0..self.width {
-                        if self.bits[y * self.width + x] {
-                            frame.fill_rectangle(
-                                Point::new(
-                                    ox + (x as f32 + quiet) * cell,
-                                    oy + (y as f32 + quiet) * cell,
-                                ),
-                                Size::new(cell, cell),
-                                ink,
-                            );
-                        }
-                    }
-                }
-            });
-        vec![geom]
+    #[test]
+    fn renders_valid_qr_matrix() {
+        let bits = vec![true, false, false, true];
+        assert!(render_qr_handle(2, &bits, 256).is_some());
     }
 }
