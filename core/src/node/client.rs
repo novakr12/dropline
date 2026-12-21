@@ -345,6 +345,7 @@ impl DroplineNode {
             kind: payload.kind(),
             size: bytes.len() as u64,
             sha256: payload.sha256_hex(),
+            copied_at_ms: Some(unix_now_ms()),
         };
         write_envelope(&mut tls, &env).await?;
         tls.write_all(bytes)

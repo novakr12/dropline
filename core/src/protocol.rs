@@ -71,6 +71,8 @@ pub enum Envelope {
         kind: ClipboardKind,
         size: u64,
         sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        copied_at_ms: Option<u64>,
     },
     OpenUrl {
         url: String,

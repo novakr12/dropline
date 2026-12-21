@@ -814,6 +814,7 @@ mod tests {
                 kind: ClipboardKind::Text,
                 size: payload.len() as u64,
                 sha256: sha256_hex(payload),
+                copied_at_ms: None,
             },
         )
         .await

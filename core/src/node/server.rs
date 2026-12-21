@@ -375,7 +375,12 @@ async fn handle_connection(
                 send_notification(&format!("From {peer_name}"), &summary);
             }
         }
-        Envelope::ClipboardPush { kind, size, sha256 } => {
+        Envelope::ClipboardPush {
+            kind,
+            size,
+            sha256,
+            copied_at_ms,
+        } => {
             let Some(peer) = trusted_opt else {
                 let _ = send_ack(&mut tls, false, Some("untrusted peer".to_string())).await;
                 return Ok(());
@@ -397,6 +402,15 @@ async fn handle_connection(
             let got_sha = sha256_hex(&buf);
             if !got_sha.eq_ignore_ascii_case(&sha256) {
                 let _ = send_ack(&mut tls, false, Some("SHA-256 mismatch".to_string())).await;
+                return Ok(());
+            }
+            let accept = state.clipboard_guard.lock().await.should_accept_remote(
+                &got_sha,
+                copied_at_ms,
+                unix_now_ms(),
+            );
+            if !accept {
+                send_ack(&mut tls, true, None).await?;
                 return Ok(());
             }
             let payload = match kind {

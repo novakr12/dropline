@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.2
+Version:        0.1.3
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -76,6 +76,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Mon Dec 21 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.3-1
+- Skip sensitive clipboard items, add freshness/duplicate guards, cap auto-sync images, and ignore VPN/virtual interfaces for LAN IP detection
+
 * Mon Dec 21 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.2-1
 - Show live outgoing pairing progress banner with SAS verification code and disable pair buttons while pairing
 

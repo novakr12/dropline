@@ -1,6 +1,6 @@
 pkgbase = dropline
 	pkgdesc = Local-first LAN and Tailscale file drop and clipboard sync
-	pkgver = 0.1.2
+	pkgver = 0.1.3
 	pkgrel = 1
 	url = https://github.com/novakr12/dropline
 	arch = x86_64
@@ -14,7 +14,7 @@ pkgbase = dropline
 	optdepends = xdg-utils: open links and received files
 	optdepends = libnotify: desktop transfer notifications
 	options = !lto
-	source = dropline-0.1.2.tar.gz::https://github.com/novakr12/dropline/archive/refs/tags/v0.1.2.tar.gz
+	source = dropline-0.1.3.tar.gz::https://github.com/novakr12/dropline/archive/refs/tags/v0.1.3.tar.gz
 	sha256sums = SKIP
 
 pkgname = dropline

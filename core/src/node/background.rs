@@ -1,5 +1,5 @@
 use super::{DroplineNode, NodeEvent, SharedState};
-use crate::clipboard::{ClipboardPayload, read_clipboard_async};
+use crate::clipboard::{ClipboardPayload, MAX_AUTO_SYNC_IMAGE_BYTES, read_clipboard_async};
 use crate::discovery::{MdnsService, probe_endpoint, query_tailscale_status};
 use crate::protocol::Envelope;
 use crate::{LinkKind, OsKind, PeerEndpoint, detect_local_ipv4};
@@ -247,9 +247,14 @@ async fn maybe_broadcast_clipboard(state: &Arc<SharedState>) {
         inner: state.clone(),
     };
     let is_image = matches!(payload, ClipboardPayload::ImagePng(_));
+    if is_image && payload.raw_bytes().len() > MAX_AUTO_SYNC_IMAGE_BYTES {
+        return;
+    }
     for p in online_paired {
         let ts_only = p.primary_link() == Some(LinkKind::Tailscale);
-        if is_image && ts_only && !cfg.sync_clipboard_images_over_tailscale {
+        if is_image
+            && (p.os == OsKind::Android || (ts_only && !cfg.sync_clipboard_images_over_tailscale))
+        {
             continue;
         }
         let _ = node.send_clipboard(&p.fingerprint, &payload).await;

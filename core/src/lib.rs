@@ -10,7 +10,7 @@ pub mod tls;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io;
-use std::net::UdpSocket;
+use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -221,19 +221,105 @@ pub fn default_hostname() -> String {
     "Dropline Device".to_string()
 }
 
-pub fn detect_local_ipv4() -> Option<String> {
-    for target in ["1.1.1.1:80", "8.8.8.8:80"] {
-        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-            && sock.connect(target).is_ok()
-            && let Ok(addr) = sock.local_addr()
-            && let std::net::IpAddr::V4(ip) = addr.ip()
-            && !ip.is_loopback()
-            && !ip.is_unspecified()
-        {
-            return Some(ip.to_string());
+fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
+}
+
+fn is_ignored_lan_iface(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "tun",
+        "tap",
+        "wg",
+        "utun",
+        "tailscale",
+        "mullvad",
+        "proton",
+        "nordlynx",
+        "docker",
+        "br-",
+        "veth",
+        "virbr",
+        "podman",
+        "cni",
+        "flannel",
+        "zt",
+        "ham",
+        "vboxnet",
+        "vmnet",
+        "lo",
+        "dummy",
+        "rmnet",
+        "ccmni",
+        "pdp_ip",
+    ];
+    const SUBSTRINGS: &[&str] = &[
+        "vpn",
+        "wireguard",
+        "tailscale",
+        "mullvad",
+        "proton",
+        "docker",
+        "vethernet",
+        "virtual",
+        "hyper-v",
+        "wsl",
+        "vmware",
+        "vbox",
+        "zerotier",
+        "loopback",
+    ];
+    PREFIXES.iter().any(|p| lower.starts_with(p)) || SUBSTRINGS.iter().any(|s| lower.contains(s))
+}
+
+fn is_physical_lan_iface(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "en", "eth", "eno", "enp", "ens", "enx", "wlan", "wlp", "wlo", "wlx", "wi-fi", "wifi",
+        "ethernet",
+    ];
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+/// Choose the best physical RFC1918 LAN IPv4 address, skipping VPN, virtual, and container links.
+pub fn select_best_lan_ipv4<'a>(
+    candidates: impl IntoIterator<Item = (&'a str, Ipv4Addr)>,
+) -> Option<String> {
+    let mut best: Option<(u32, Ipv4Addr)> = None;
+    for (name, ip) in candidates {
+        if !is_rfc1918_ipv4(ip) || is_ignored_lan_iface(name) {
+            continue;
+        }
+        let iface_score = if is_physical_lan_iface(name) { 100 } else { 20 };
+        let [a, b, _, _] = ip.octets();
+        let subnet_score = if a == 192 && b == 168 {
+            30
+        } else if a == 172 && (16..=31).contains(&b) {
+            20
+        } else {
+            10
+        };
+        let score = iface_score + subnet_score;
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, ip));
         }
     }
-    None
+    best.map(|(_, ip)| ip.to_string())
+}
+
+pub fn detect_local_ipv4() -> Option<String> {
+    let ifaces = if_addrs::get_if_addrs().ok()?;
+    let candidates = ifaces.iter().filter_map(|iface| {
+        if iface.is_loopback() {
+            return None;
+        }
+        match iface.addr {
+            if_addrs::IfAddr::V4(ref v4) => Some((iface.name.as_str(), v4.ip)),
+            if_addrs::IfAddr::V6(_) => None,
+        }
+    });
+    select_best_lan_ipv4(candidates)
 }
 
 /// Sanitize a relative file path received from a peer to prevent path traversal.
@@ -364,4 +450,32 @@ pub fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_best_lan_ipv4_skips_vpn_virtual_and_prefers_wifi_lan() {
+        let mixed = [
+            ("wg0", Ipv4Addr::new(10, 64, 0, 2)),
+            ("tun0", Ipv4Addr::new(10, 8, 0, 6)),
+            ("mullvad0", Ipv4Addr::new(10, 65, 1, 2)),
+            ("tailscale0", Ipv4Addr::new(100, 107, 170, 65)),
+            ("docker0", Ipv4Addr::new(172, 17, 0, 1)),
+            ("veth123", Ipv4Addr::new(172, 18, 0, 5)),
+            ("vEthernet (WSL)", Ipv4Addr::new(172, 24, 16, 1)),
+            ("wlp3s0", Ipv4Addr::new(192, 168, 1, 42)),
+        ];
+        assert_eq!(select_best_lan_ipv4(mixed).as_deref(), Some("192.168.1.42"));
+
+        let only_vpn = [
+            ("lo", Ipv4Addr::new(127, 0, 0, 1)),
+            ("tun0", Ipv4Addr::new(10, 8, 0, 6)),
+            ("tailscale0", Ipv4Addr::new(100, 107, 170, 65)),
+            ("enp2s0", Ipv4Addr::new(169, 254, 1, 9)),
+        ];
+        assert_eq!(select_best_lan_ipv4(only_vpn), None);
+    }
 }

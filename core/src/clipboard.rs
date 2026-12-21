@@ -1,6 +1,21 @@
 use crate::protocol::ClipboardKind;
-use crate::{MAX_CLIPBOARD_BYTES, sha256_hex};
+use crate::{MAX_CLIPBOARD_BYTES, sha256_hex, unix_now_ms};
 use std::time::{Duration, Instant};
+
+/// Ignore remotely pushed clipboard payloads older than 2 minutes.
+pub const CLIPBOARD_STALE_MS: u64 = 120_000;
+/// Cap automatically broadcast clipboard PNGs at 4 MiB (manual sends still allow 16 MiB).
+pub const MAX_AUTO_SYNC_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Returns true if Wayland clipboard MIME types indicate concealed password-manager content.
+pub fn is_sensitive_wayland_types(types: &str) -> bool {
+    types.lines().any(|raw| {
+        let lower = raw.trim().to_ascii_lowercase();
+        lower == "x-kde-passwordmanagerhint"
+            || lower == "application/x-password"
+            || lower.contains("passwordmanager")
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipboardPayload {
@@ -46,11 +61,12 @@ impl ClipboardPayload {
     }
 }
 
-/// Prevents clipboard echo loops when writing a remotely received payload.
+/// Prevents clipboard echo loops and rejects stale/older remote writes.
 #[derive(Debug, Default)]
 pub struct ClipboardGuard {
     last_hash: Option<String>,
     last_remote_write: Option<Instant>,
+    last_local_change_ms: u64,
 }
 
 impl ClipboardGuard {
@@ -69,7 +85,30 @@ impl ClipboardGuard {
             return false;
         }
         self.last_hash = Some(hash.to_string());
+        self.last_local_change_ms = unix_now_ms();
         true
+    }
+
+    /// Returns true if an incoming remote clipboard payload should overwrite the local clipboard.
+    pub fn should_accept_remote(&self, hash: &str, copied_at_ms: Option<u64>, now_ms: u64) -> bool {
+        if self.last_hash.as_deref() == Some(hash) {
+            return false;
+        }
+        if let Some(ts) = copied_at_ms {
+            if now_ms.saturating_sub(ts) > CLIPBOARD_STALE_MS {
+                return false;
+            }
+            if self.last_local_change_ms > 0 && ts.saturating_add(2_000) < self.last_local_change_ms
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_last_local_change_ms(&mut self, ms: u64) {
+        self.last_local_change_ms = ms;
     }
 }
 
@@ -137,6 +176,9 @@ async fn read_wayland_clipboard_async() -> Option<ClipboardPayload> {
         return None;
     }
     let types = String::from_utf8_lossy(&types_out.stdout);
+    if is_sensitive_wayland_types(&types) {
+        return None;
+    }
     if types.lines().any(|t| t.trim() == "image/png") {
         let img = tokio::process::Command::new("wl-paste")
             .args(["--type", "image/png"])
@@ -182,6 +224,9 @@ fn read_wayland_clipboard() -> Option<ClipboardPayload> {
         return None;
     }
     let types = String::from_utf8_lossy(&types_out.stdout);
+    if is_sensitive_wayland_types(&types) {
+        return None;
+    }
     if types.lines().any(|t| t.trim() == "image/png") {
         let img = std::process::Command::new("wl-paste")
             .args(["--type", "image/png"])
@@ -239,7 +284,27 @@ fn write_wayland_clipboard(payload: &ClipboardPayload) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn is_windows_clipboard_sensitive() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+    }
+    const EXCLUDE: &str = "ExcludeClipboardContentFromMonitorProcessing\0";
+    let wide: Vec<u16> = EXCLUDE.encode_utf16().collect();
+    // SAFETY: `wide` is NUL-terminated UTF-16 valid for the call; IsClipboardFormatAvailable takes a u32 format id.
+    unsafe {
+        let fmt = RegisterClipboardFormatW(wide.as_ptr());
+        fmt != 0 && IsClipboardFormatAvailable(fmt) != 0
+    }
+}
+
 fn read_arboard_clipboard() -> Option<ClipboardPayload> {
+    #[cfg(target_os = "windows")]
+    if is_windows_clipboard_sensitive() {
+        return None;
+    }
     let mut cb = arboard::Clipboard::new().ok()?;
     if let Ok(text) = cb.get_text()
         && !text.is_empty()
@@ -281,5 +346,43 @@ fn write_arboard_clipboard(payload: &ClipboardPayload) -> Result<(), String> {
             })
             .map_err(|e| format!("clipboard set image: {e}"))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_sensitive_wayland_clipboard_hints() {
+        assert!(is_sensitive_wayland_types(
+            "text/plain;charset=utf-8\nx-kde-passwordManagerHint\n"
+        ));
+        assert!(is_sensitive_wayland_types("application/x-password\n"));
+        assert!(is_sensitive_wayland_types(
+            "UTF8_STRING\nX-KDE-PasswordManagerHint"
+        ));
+        assert!(!is_sensitive_wayland_types(
+            "text/plain;charset=utf-8\nimage/png\n"
+        ));
+    }
+
+    #[test]
+    fn guard_rejects_duplicate_stale_and_older_remote_clips() {
+        let mut guard = ClipboardGuard::default();
+        let now = 500_000u64;
+        guard.record_remote_write("hash-a".to_string());
+        guard.set_last_local_change_ms(now - 10_000);
+
+        // Duplicate rejected
+        assert!(!guard.should_accept_remote("hash-a", Some(now), now));
+        // Stale (> 2 min) rejected
+        assert!(!guard.should_accept_remote("hash-b", Some(now - CLIPBOARD_STALE_MS - 1), now));
+        // Older than local copy (beyond 2s skew margin) rejected
+        assert!(!guard.should_accept_remote("hash-b", Some(now - 15_000), now));
+        // Fresh copy accepted
+        assert!(guard.should_accept_remote("hash-b", Some(now - 1_000), now));
+        // Legacy peer without timestamp accepted if not duplicate
+        assert!(guard.should_accept_remote("hash-c", None, now));
     }
 }
