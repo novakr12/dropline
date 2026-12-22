@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.4
+Version:        0.1.5
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -76,6 +76,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Tue Dec 22 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.5-1
+- Use fewer resources in the background with less frequent device discovery and fewer worker threads
+
 * Tue Dec 22 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.4-1
 - Harden pairing with committed codes confirmed on both sides, respect password-manager entries on X11, support larger file lists, and keep stalled devices from blocking clipboard sync
 

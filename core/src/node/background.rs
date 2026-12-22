@@ -10,7 +10,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-const PEER_STALE_MS: u64 = 30_000;
+const PEER_STALE_MS: u64 = 90_000;
 
 async fn start_mdns_for(
     state: &SharedState,
@@ -43,7 +43,7 @@ pub(crate) async fn run_discovery_loop(
     let mut by_fullname: HashMap<String, String> = HashMap::new();
     let own_id = state.identity.device_id.clone();
 
-    let mut interval = tokio::time::interval(Duration::from_secs(15));
+    let mut interval = tokio::time::interval(Duration::from_secs(60));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {

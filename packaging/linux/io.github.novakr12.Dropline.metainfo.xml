@@ -26,6 +26,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.5" date="2026-12-22">
+      <description>
+        <p>Use fewer resources in the background with less frequent device discovery and fewer worker threads.</p>
+      </description>
+    </release>
     <release version="0.1.4" date="2026-12-22">
       <description>
         <p>Harden pairing with committed codes that both sides confirm (update Dropline on both devices before pairing), respect password-manager entries on X11, support larger file lists, and keep stalled devices from blocking clipboard sync.</p>
