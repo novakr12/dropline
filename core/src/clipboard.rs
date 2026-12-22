@@ -2,12 +2,11 @@ use crate::protocol::ClipboardKind;
 use crate::{MAX_CLIPBOARD_BYTES, sha256_hex};
 use std::time::{Duration, Instant};
 
-/// Ignore remotely pushed clipboard payloads older than 2 minutes.
 /// Cap automatically broadcast clipboard PNGs at 4 MiB (manual sends still allow 16 MiB).
 pub const MAX_AUTO_SYNC_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Returns true if the offered clipboard types (Wayland or X11) indicate concealed password-manager content.
-pub fn is_sensitive_wayland_types(types: &str) -> bool {
+pub fn is_sensitive_clipboard_types(types: &str) -> bool {
     types.lines().any(|raw| {
         let lower = raw.trim().to_ascii_lowercase();
         lower == "x-kde-passwordmanagerhint"
@@ -166,7 +165,7 @@ async fn read_wayland_clipboard_async() -> Result<Option<ClipboardPayload>, WlPa
         return Ok(None);
     }
     let types = String::from_utf8_lossy(&types_out.stdout);
-    if is_sensitive_wayland_types(&types) {
+    if is_sensitive_clipboard_types(&types) {
         return Ok(None);
     }
     if types.lines().any(|t| t.trim() == "image/png") {
@@ -214,7 +213,7 @@ fn read_wayland_clipboard() -> Result<Option<ClipboardPayload>, WlPasteMissing> 
         return Ok(None);
     }
     let types = String::from_utf8_lossy(&types_out.stdout);
-    if is_sensitive_wayland_types(&types) {
+    if is_sensitive_clipboard_types(&types) {
         return Ok(None);
     }
     if types.lines().any(|t| t.trim() == "image/png") {
@@ -353,7 +352,7 @@ fn x11_clipboard_types() -> Option<String> {
 
 fn read_arboard_clipboard() -> Option<ClipboardPayload> {
     #[cfg(target_os = "linux")]
-    if x11_clipboard_types().is_none_or(|types| is_sensitive_wayland_types(&types)) {
+    if x11_clipboard_types().is_none_or(|types| is_sensitive_clipboard_types(&types)) {
         return None;
     }
     #[cfg(target_os = "windows")]
@@ -410,14 +409,14 @@ mod tests {
 
     #[test]
     fn detects_sensitive_wayland_clipboard_hints() {
-        assert!(is_sensitive_wayland_types(
+        assert!(is_sensitive_clipboard_types(
             "text/plain;charset=utf-8\nx-kde-passwordManagerHint\n"
         ));
-        assert!(is_sensitive_wayland_types("application/x-password\n"));
-        assert!(is_sensitive_wayland_types(
+        assert!(is_sensitive_clipboard_types("application/x-password\n"));
+        assert!(is_sensitive_clipboard_types(
             "UTF8_STRING\nX-KDE-PasswordManagerHint"
         ));
-        assert!(!is_sensitive_wayland_types(
+        assert!(!is_sensitive_clipboard_types(
             "text/plain;charset=utf-8\nimage/png\n"
         ));
     }

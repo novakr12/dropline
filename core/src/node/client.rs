@@ -255,19 +255,20 @@ impl DroplineNode {
         transfer_id: String,
         peer_name: String,
     ) -> Result<Vec<String>, String> {
+        let progress = TransferProgress {
+            transfer_id: transfer_id.clone(),
+            peer_name: peer_name.clone(),
+            direction: TransferDirection::Send,
+            current_file: "Preparing…".to_string(),
+            files_done: 0,
+            files_total: paths.len(),
+            bytes_done: 0,
+            bytes_total: 0,
+            finished: false,
+            error: None,
+        };
         self.inner
-            .emit(NodeEvent::TransferUpdated(TransferProgress {
-                transfer_id: transfer_id.clone(),
-                peer_name: peer_name.clone(),
-                direction: TransferDirection::Send,
-                current_file: "Preparing…".to_string(),
-                files_done: 0,
-                files_total: paths.len(),
-                bytes_done: 0,
-                bytes_total: 0,
-                finished: false,
-                error: None,
-            }));
+            .emit(NodeEvent::TransferUpdated(progress.clone()));
 
         let mut entries = Vec::with_capacity(paths.len());
         let mut total_bytes = 0u64;
@@ -327,35 +328,26 @@ impl DroplineNode {
         }
 
         let files_total = entries.len();
+        let progress = TransferProgress {
+            bytes_total: total_bytes,
+            ..progress
+        };
         let (mut reader, mut writer) = tokio::io::split(tls);
         let sending = async {
             let mut bytes_done = 0u64;
             for (idx, (path, meta)) in entries.iter().enumerate() {
-                let progress_state = self.inner.clone();
-                let tid = transfer_id.clone();
-                let pname = peer_name.clone();
-                let fname = meta.rel_path.clone();
+                let mut sent = bytes_done;
                 let mut last_emit = std::time::Instant::now();
-                let base = bytes_done;
-                let mut local_done = 0u64;
-
                 send_file_stream(&mut writer, path, meta.size, |chunk| {
-                    local_done += chunk;
-                    if last_emit.elapsed() >= Duration::from_millis(80)
-                        || base + local_done == total_bytes
-                    {
-                        progress_state.emit(NodeEvent::TransferUpdated(TransferProgress {
-                            transfer_id: tid.clone(),
-                            peer_name: pname.clone(),
-                            direction: TransferDirection::Send,
-                            current_file: fname.clone(),
-                            files_done: idx,
-                            files_total,
-                            bytes_done: base + local_done,
-                            bytes_total: total_bytes,
-                            finished: false,
-                            error: None,
-                        }));
+                    sent += chunk;
+                    if last_emit.elapsed() >= Duration::from_millis(80) || sent == total_bytes {
+                        self.inner
+                            .emit(NodeEvent::TransferUpdated(TransferProgress {
+                                current_file: meta.rel_path.clone(),
+                                files_done: idx,
+                                bytes_done: sent,
+                                ..progress.clone()
+                            }));
                         last_emit = std::time::Instant::now();
                     }
                 })
@@ -394,16 +386,11 @@ impl DroplineNode {
 
         self.inner
             .emit(NodeEvent::TransferUpdated(TransferProgress {
-                transfer_id,
-                peer_name: peer_name.clone(),
-                direction: TransferDirection::Send,
                 current_file: String::new(),
                 files_done: files_total,
-                files_total,
                 bytes_done: total_bytes,
-                bytes_total: total_bytes,
                 finished: true,
-                error: None,
+                ..progress
             }));
 
         let summary = if files_total == 1 {
