@@ -169,6 +169,7 @@ async fn cut_connection_leaves_nothing_behind_and_is_reported() {
         transfer_id: "cut".to_string(),
         files: vec![meta("movie.mkv", &bytes)],
         total_bytes: bytes.len() as u64,
+        backup: false,
     };
     write_envelope(&mut tls, &offer).await.unwrap();
     let reply = read_envelope(&mut tls).await.unwrap();
@@ -240,6 +241,7 @@ async fn transfers_with_the_same_id_do_not_share_a_temporary_file() {
             transfer_id: "same".to_string(),
             files: vec![meta("clip.mp4", bytes)],
             total_bytes: bytes.len() as u64,
+            backup: false,
         };
         write_envelope(&mut tls, &offer).await.unwrap();
         let reply = read_envelope(&mut tls).await.unwrap();
@@ -494,4 +496,91 @@ async fn address_that_worked_is_kept_when_the_home_address_is_unreachable() {
         .send_files(&sender.fp(), vec![file])
         .await
         .unwrap();
+}
+
+async fn back_up(from: &TestNode, to: &TestNode, name: &str, bytes: &[u8]) -> Envelope {
+    let (_, mut tls, _) = from.node.connect_verified(&to.fp()).await.unwrap();
+    let offer = Envelope::FileOffer {
+        transfer_id: "backup".to_string(),
+        files: vec![meta(name, bytes)],
+        total_bytes: bytes.len() as u64,
+        backup: true,
+    };
+    write_envelope(&mut tls, &offer).await.unwrap();
+    let reply = read_envelope(&mut tls).await.unwrap();
+    if !matches!(reply, Envelope::FileAccept { accepted: true, .. }) {
+        return reply;
+    }
+    tls.write_all(bytes).await.unwrap();
+    tls.flush().await.unwrap();
+    read_envelope(&mut tls).await.unwrap()
+}
+
+#[tokio::test]
+async fn repeated_backup_keeps_one_copy_and_never_overwrites() {
+    let (phone, computer) = paired("backup").await;
+    let name = "Photos/Pixel/2026-12/IMG_1.jpg";
+    for bytes in [
+        b"original",
+        b"original",
+        b"edited!!",
+        b"edited!!",
+        b"original",
+    ] {
+        let done = back_up(&phone, &computer, name, bytes).await;
+        assert!(matches!(done, Envelope::FileComplete { ok: true, .. }));
+    }
+
+    let month = computer.downloads().join("Photos/Pixel/2026-12");
+    assert_eq!(names_in(&month), ["IMG_1 (2).jpg", "IMG_1.jpg"]);
+    assert_eq!(std::fs::read(month.join("IMG_1.jpg")).unwrap(), b"original");
+    assert_eq!(
+        std::fs::read(month.join("IMG_1 (2).jpg")).unwrap(),
+        b"edited!!"
+    );
+}
+
+#[tokio::test]
+async fn backup_is_refused_when_files_need_approval() {
+    let (phone, computer) = paired("backup-approval").await;
+    let mut cfg = computer.node.config().await;
+    cfg.auto_accept_paired = false;
+    computer.node.update_config(cfg).await.unwrap();
+
+    let reply = back_up(&phone, &computer, "Photos/a.jpg", b"x").await;
+
+    let Envelope::FileAccept {
+        accepted: false,
+        reason: Some(reason),
+        ..
+    } = reply
+    else {
+        panic!("expected a refusal: {reply:?}");
+    };
+    assert!(reason.contains("Auto-accept"), "{reason}");
+}
+
+#[tokio::test]
+async fn backup_uses_the_photo_folder_and_is_refused_while_it_is_missing() {
+    let (phone, computer) = paired("photo-dir").await;
+    let photos = computer.dir.join("drive");
+    let mut cfg = computer.node.config().await;
+    cfg.photo_dir = Some(photos.clone());
+    computer.node.update_config(cfg).await.unwrap();
+    let name = "Photos/Pixel/2026-12/a.jpg";
+
+    let missing = back_up(&phone, &computer, name, b"x").await;
+    assert!(
+        matches!(&missing, Envelope::FileAccept { accepted: false, reason: Some(r), .. } if r.contains("missing")),
+        "{missing:?}"
+    );
+    assert!(!photos.exists());
+
+    std::fs::create_dir(&photos).unwrap();
+    for _ in 0..2 {
+        let done = back_up(&phone, &computer, name, b"x").await;
+        assert!(matches!(done, Envelope::FileComplete { ok: true, .. }));
+    }
+    assert_eq!(names_in(&photos.join("Pixel/2026-12")), ["a.jpg"]);
+    assert!(!computer.downloads().join("Photos").exists());
 }

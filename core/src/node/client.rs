@@ -294,6 +294,7 @@ impl DroplineNode {
             transfer_id: transfer_id.clone(),
             files: entries.iter().map(|(_, m)| m.clone()).collect(),
             total_bytes,
+            backup: false,
         };
         let offer_bytes = serde_json::to_vec(&offer).map_or(0, |v| v.len());
         if offer_bytes > crate::MAX_TRUSTED_ENVELOPE_BYTES {

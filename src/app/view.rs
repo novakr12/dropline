@@ -24,6 +24,35 @@ fn medium() -> Font {
     }
 }
 
+fn folder_field<'a>(
+    palette: Palette,
+    label: &'a str,
+    placeholder: &str,
+    value: &str,
+    on_input: fn(String) -> Message,
+    on_pick: Message,
+) -> Element<'a, Message> {
+    column![
+        text(label).size(11).color(palette.muted),
+        row![
+            text_input(placeholder, value)
+                .width(Length::Fill)
+                .size(12)
+                .padding([6, 9])
+                .style(theme::text_input_style(palette))
+                .on_input(on_input),
+            button(text("Choose…").size(12))
+                .padding([6, 12])
+                .style(theme::subtle_button(palette))
+                .on_press(on_pick),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    ]
+    .spacing(3)
+    .into()
+}
+
 fn rule<'a>(palette: Palette) -> Element<'a, Message> {
     container(Space::new().height(1))
         .width(Length::Fill)
@@ -781,24 +810,22 @@ impl DroplineApp {
                     .spacing(3),
                 ]
                 .spacing(10),
-                column![
-                    text("Download Directory").size(11).color(palette.muted),
-                    row![
-                        text_input("~/Downloads/Dropline", &self.download_dir_input)
-                            .width(Length::Fill)
-                            .size(12)
-                            .padding([6, 9])
-                            .style(theme::text_input_style(palette))
-                            .on_input(Message::SetDownloadDir),
-                        button(text("Choose…").size(12))
-                            .padding([6, 12])
-                            .style(theme::subtle_button(palette))
-                            .on_press(Message::PickDownloadDir),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                ]
-                .spacing(3),
+                folder_field(
+                    palette,
+                    "Download Directory",
+                    "~/Downloads/Dropline",
+                    &self.download_dir_input,
+                    Message::SetDownloadDir,
+                    Message::PickDownloadDir,
+                ),
+                folder_field(
+                    palette,
+                    "Photo Backup Folder",
+                    &self.cfg.download_dir.join("Photos").to_string_lossy(),
+                    &self.photo_dir_input,
+                    Message::SetPhotoDir,
+                    Message::PickPhotoDir,
+                ),
                 checkbox(self.cfg.auto_accept_paired)
                     .label("Auto-accept files from paired devices")
                     .size(15)

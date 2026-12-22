@@ -1,6 +1,6 @@
 use crate::{
     CHUNK_SIZE, MAX_ENVELOPE_BYTES, MAX_TRUSTED_ENVELOPE_BYTES, OsKind, bytes_to_hex,
-    sanitize_rel_path, unique_dest_path,
+    dest_candidates, sanitize_rel_path, unique_dest_path,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -65,6 +65,8 @@ pub enum Envelope {
         transfer_id: String,
         files: Vec<FileMeta>,
         total_bytes: u64,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        backup: bool,
     },
     FileAccept {
         transfer_id: String,
@@ -327,6 +329,25 @@ async fn move_into_place(
         return Err(format!("finalize file {}: {err}", final_path.display()));
     }
     Ok(final_path)
+}
+
+pub async fn keep_one_copy(download_dir: &Path, meta: &FileMeta, saved: PathBuf) -> PathBuf {
+    let Some(rel) = sanitize_rel_path(&meta.rel_path) else {
+        return saved;
+    };
+    for existing in dest_candidates(download_dir, &rel).take_while(|path| *path != saved) {
+        let same_size = tokio::fs::symlink_metadata(&existing)
+            .await
+            .is_ok_and(|info| info.is_file() && info.len() == meta.size);
+        if same_size
+            && let Ok((_, sha)) = hash_file(&existing).await
+            && sha.eq_ignore_ascii_case(&meta.sha256)
+        {
+            let _ = tokio::fs::remove_file(&saved).await;
+            return existing;
+        }
+    }
+    saved
 }
 
 async fn reserve_dest_path(download_dir: &Path, rel: &Path) -> std::io::Result<PathBuf> {

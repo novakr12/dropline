@@ -61,6 +61,8 @@ pub enum Message {
     FilesPicked(Vec<PathBuf>),
     PickDownloadDir,
     DownloadDirPicked(Option<PathBuf>),
+    PickPhotoDir,
+    PhotoDirPicked(Option<PathBuf>),
     SendClipboard(String),
     PairWithPeer(String),
     UnpairPeer(String),
@@ -86,6 +88,7 @@ pub enum Message {
     SetDeviceName(String),
     SetPort(String),
     SetDownloadDir(String),
+    SetPhotoDir(String),
     ToggleAutoAccept(bool),
     ToggleSyncClipboard(bool),
     ToggleSyncImagesTs(bool),
@@ -144,6 +147,7 @@ pub struct DroplineApp {
     pub(super) cfg: Config,
     pub(super) port_input: String,
     pub(super) download_dir_input: String,
+    pub(super) photo_dir_input: String,
     cached_theme: Theme,
     pub(super) cached_palette: Palette,
 }
@@ -152,6 +156,7 @@ impl DroplineApp {
     pub fn boot(node: DroplineNode, initial_cfg: Config, hidden: bool) -> (Self, Task<Message>) {
         let port_input = initial_cfg.port.to_string();
         let download_dir_input = initial_cfg.download_dir.to_string_lossy().into_owned();
+        let photo_dir_input = photo_dir_text(&initial_cfg);
         let (cached_theme, cached_palette) =
             theme::resolve_theme(initial_cfg.theme, &initial_cfg.accent_hex);
         let mut app = Self {
@@ -179,6 +184,7 @@ impl DroplineApp {
             cfg: initial_cfg,
             port_input,
             download_dir_input,
+            photo_dir_input,
             cached_theme,
             cached_palette,
         };
@@ -280,6 +286,7 @@ impl DroplineApp {
             } => {
                 self.port_input = cfg.port.to_string();
                 self.download_dir_input = cfg.download_dir.to_string_lossy().into_owned();
+                self.photo_dir_input = photo_dir_text(&cfg);
                 self.cfg = cfg;
                 self.refresh_theme_cache();
                 self.peers = peers;
@@ -474,17 +481,22 @@ impl DroplineApp {
             Message::DownloadDirPicked(Some(dir)) => {
                 self.download_dir_input = dir.to_string_lossy().into_owned();
                 self.cfg.download_dir = dir;
-                let cfg = self.cfg.clone();
-                let node = self.node.clone();
-                Task::perform(
-                    async move {
-                        node.update_config(cfg).await?;
-                        Ok("Download folder updated".to_string())
-                    },
-                    Message::ActionDone,
-                )
+                self.save_config_task("Download folder updated")
             }
-            Message::DownloadDirPicked(None) => Task::none(),
+            Message::PickPhotoDir => {
+                let initial = self
+                    .cfg
+                    .photo_dir
+                    .as_ref()
+                    .unwrap_or(&self.cfg.download_dir);
+                Task::perform(pick_folder_dialog(initial.clone()), Message::PhotoDirPicked)
+            }
+            Message::PhotoDirPicked(Some(dir)) => {
+                self.photo_dir_input = dir.to_string_lossy().into_owned();
+                self.cfg.photo_dir = Some(dir);
+                self.save_config_task("Photo backup folder updated")
+            }
+            Message::DownloadDirPicked(None) | Message::PhotoDirPicked(None) => Task::none(),
             Message::SendClipboard(fp) => {
                 let node = self.node.clone();
                 Task::perform(
@@ -702,6 +714,10 @@ impl DroplineApp {
                 self.download_dir_input = v;
                 Task::none()
             }
+            Message::SetPhotoDir(v) => {
+                self.photo_dir_input = v;
+                Task::none()
+            }
             Message::ToggleAutoAccept(v) => {
                 self.cfg.auto_accept_paired = v;
                 Task::none()
@@ -738,17 +754,23 @@ impl DroplineApp {
                 if !dir.is_empty() {
                     self.cfg.download_dir = PathBuf::from(dir);
                 }
-                let cfg = self.cfg.clone();
-                let node = self.node.clone();
-                Task::perform(
-                    async move {
-                        node.update_config(cfg).await?;
-                        Ok("Settings saved".to_string())
-                    },
-                    Message::ActionDone,
-                )
+                let photo_dir = self.photo_dir_input.trim();
+                self.cfg.photo_dir = (!photo_dir.is_empty()).then(|| PathBuf::from(photo_dir));
+                self.save_config_task("Settings saved")
             }
         }
+    }
+
+    fn save_config_task(&self, done: &'static str) -> Task<Message> {
+        let cfg = self.cfg.clone();
+        let node = self.node.clone();
+        Task::perform(
+            async move {
+                node.update_config(cfg).await?;
+                Ok(done.to_string())
+            },
+            Message::ActionDone,
+        )
     }
 
     fn send_files_task(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
@@ -894,6 +916,13 @@ pub fn run_gui(node: DroplineNode, cfg: Config, hidden: bool) -> iced::Result {
     .run();
     tray::shutdown();
     result
+}
+
+fn photo_dir_text(cfg: &Config) -> String {
+    cfg.photo_dir
+        .as_ref()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ Fast, local-first cross-device file drop, clipboard sync, and link/note pusher o
 - **Dual-path discovery**: automatic mDNS (`_dropline._tcp.local.`) on LAN plus `tailscale status --json` peer probing with automatic LAN-first, Tailscale-fallback routing
 - **Works over other VPNs** such as WireGuard and ZeroTier: pair once using the device's VPN address and Dropline remembers it
 - **Chunked file streaming** with SHA-256 verification, path-traversal protection, and atomic `.part` commits
+- **Photo backup** from Android: press **Back up now** on the phone to copy new camera photos and videos to `Photos/<phone name>/<year-month>/` in the download folder, or to a separate photo folder chosen in Settings
 - **Clipboard sync** for text and PNG images (`wl-paste`/`wl-copy` on Wayland, `arboard` fallback) with loop prevention
 - **Push URLs & notes** to paired devices (`http://` and `https://` validated)
 - **System tray**: closing the window keeps Dropline receiving in the background; quit from the tray menu (GNOME needs the AppIndicator extension, otherwise closing the window quits)

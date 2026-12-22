@@ -26,6 +26,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.8" date="2026-12-22">
+      <description>
+        <p>Back up camera photos and videos from Dropline for Android, with a setting for the folder they are saved in.</p>
+      </description>
+    </release>
     <release version="0.1.7" date="2026-12-22">
       <description>
         <p>Add a tray icon so Dropline keeps receiving after you close the window, open the running copy instead of showing an error, keep devices reachable over VPNs such as WireGuard and ZeroTier, stop lag when switching tabs quickly, and keep saved files private to your user.</p>

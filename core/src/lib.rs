@@ -357,28 +357,33 @@ pub fn sanitize_rel_path(raw: &str) -> Option<PathBuf> {
 
 /// Choose a non-colliding destination path inside `base_dir` for `rel`.
 pub fn unique_dest_path(base_dir: &Path, rel: &Path) -> PathBuf {
-    let is_free = |path: &Path| path.symlink_metadata().is_err();
+    dest_candidates(base_dir, rel)
+        .find(|path| path.symlink_metadata().is_err())
+        .unwrap_or_else(|| base_dir.join(format!("file-{}", unix_now_ms())))
+}
+
+pub(crate) fn dest_candidates(base_dir: &Path, rel: &Path) -> impl Iterator<Item = PathBuf> {
     let candidate = base_dir.join(rel);
-    if is_free(&candidate) {
-        return candidate;
-    }
-    let parent = candidate.parent().unwrap_or(base_dir);
+    let parent = candidate.parent().unwrap_or(base_dir).to_path_buf();
     let stem = candidate
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("file");
-    let ext = candidate.extension().and_then(|e| e.to_str());
-    for n in 2..10_000u32 {
-        let filename = match ext {
+        .unwrap_or("file")
+        .to_string();
+    let ext = candidate
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(ToString::to_string);
+    let last_resort = parent.join(format!("{stem}-{}", unix_now_ms()));
+    let numbered = (2..10_000u32).map(move |n| {
+        parent.join(match ext.as_deref() {
             Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
             _ => format!("{stem} ({n})"),
-        };
-        let next = parent.join(filename);
-        if is_free(&next) {
-            return next;
-        }
-    }
-    parent.join(format!("{stem}-{}", unix_now_ms()))
+        })
+    });
+    std::iter::once(candidate)
+        .chain(numbered)
+        .chain(std::iter::once(last_resort))
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {

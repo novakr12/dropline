@@ -4,7 +4,8 @@ use crate::config::TrustedPeer;
 use crate::identity::{pair_commitment, random_nonce, sas_code};
 use crate::notify::{open_url_safely, send_notification, validate_open_url};
 use crate::protocol::{
-    ClipboardKind, Envelope, read_envelope, read_envelope_up_to, recv_file_stream, write_envelope,
+    ClipboardKind, Envelope, keep_one_copy, read_envelope, read_envelope_up_to, recv_file_stream,
+    write_envelope,
 };
 use crate::tls::peer_cert_fingerprint;
 use crate::{
@@ -268,8 +269,9 @@ async fn handle_connection(
         }
         Envelope::FileOffer {
             transfer_id,
-            files,
+            mut files,
             total_bytes,
+            backup,
         } => {
             let cfg = state.config.read().await.clone();
             let peer_name = trusted_opt
@@ -277,7 +279,22 @@ async fn handle_connection(
                 .map(|p| p.name.clone())
                 .unwrap_or_else(|| remote_addr.ip().to_string());
             let peer_os = trusted_opt.as_ref().map(|p| p.os).unwrap_or_default();
-            let accepted = if trusted_opt.is_some() && cfg.auto_accept_paired {
+            let trusted = trusted_opt.is_some() && cfg.auto_accept_paired;
+            let photo_dir = cfg.photo_dir.as_ref().filter(|_| backup);
+            let backup_refusal = if !backup {
+                None
+            } else if !trusted {
+                Some(
+                    "turn on \"Auto-accept files from paired devices\" in Dropline on the computer",
+                )
+            } else if photo_dir.is_some_and(|dir| !dir.is_dir()) {
+                Some("the photo backup folder is missing on the computer")
+            } else {
+                None
+            };
+            let accepted = if backup {
+                backup_refusal.is_none()
+            } else if trusted {
                 true
             } else {
                 state
@@ -300,11 +317,7 @@ async fn handle_connection(
                 &Envelope::FileAccept {
                     transfer_id: transfer_id.clone(),
                     accepted,
-                    reason: if accepted {
-                        None
-                    } else {
-                        Some("declined".to_string())
-                    },
+                    reason: (!accepted).then(|| backup_refusal.unwrap_or("declined").to_string()),
                 },
             )
             .await?;
@@ -312,7 +325,15 @@ async fn handle_connection(
                 return Ok(());
             }
 
-            crate::protocol::remove_abandoned_parts(&cfg.download_dir).await;
+            if photo_dir.is_some() {
+                for file in &mut files {
+                    if let Some(rest) = file.rel_path.strip_prefix("Photos/") {
+                        file.rel_path = rest.to_string();
+                    }
+                }
+            }
+            let dest_dir = photo_dir.unwrap_or(&cfg.download_dir);
+            crate::protocol::remove_abandoned_parts(dest_dir).await;
             let part_id = format!("{}-{}", std::process::id(), state.next_uid());
             let mut saved = Vec::with_capacity(files.len());
             let mut bytes_done = 0u64;
@@ -326,7 +347,7 @@ async fn handle_connection(
                 let mut local_done = 0u64;
                 let mut last_emit = std::time::Instant::now();
 
-                match recv_file_stream(&mut tls, &cfg.download_dir, &part_id, idx, meta, |chunk| {
+                match recv_file_stream(&mut tls, dest_dir, &part_id, idx, meta, |chunk| {
                     local_done += chunk;
                     if last_emit.elapsed() >= Duration::from_millis(80)
                         || base + local_done == total_bytes
@@ -348,7 +369,10 @@ async fn handle_connection(
                 })
                 .await
                 {
-                    Ok(path) => {
+                    Ok(mut path) => {
+                        if backup {
+                            path = keep_one_copy(dest_dir, meta, path).await;
+                        }
                         bytes_done += meta.size;
                         saved.push(path);
                     }
@@ -406,6 +430,9 @@ async fn handle_connection(
                 error: None,
             }));
 
+            if backup {
+                return Ok(());
+            }
             let summary = if files_total == 1 {
                 files[0].rel_path.clone()
             } else {
