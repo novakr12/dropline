@@ -179,14 +179,14 @@ async fn refresh_tailscale_and_trusted(state: &Arc<SharedState>) {
     }
 
     // Probe saved trusted peers concurrently and mark unreachable ones offline if stale.
-    let trusted = state.peers.read().await.peers.clone();
+    let trusted = state.merged_peers().await.into_iter().filter(|p| p.paired);
     let mut set = JoinSet::new();
     for tp in trusted {
         let st = state.clone();
         let hello = our_hello.clone();
         set.spawn(async move {
             let mut reached = false;
-            for ep in tp.endpoints() {
+            for ep in tp.endpoints {
                 if let Ok((
                     Envelope::Hello {
                         device_id,

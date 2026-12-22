@@ -95,13 +95,13 @@ impl DroplineNode {
             sas_code: None,
         })));
 
-        let (mut tls, link, peer_fp) =
-            connect_to_endpoints(&endpoints, self.inner.client_cfg.clone()).await?;
-        if let Some(expected) = expected_fp.as_deref()
-            && !peer_fp.eq_ignore_ascii_case(expected)
-        {
-            return Err("peer certificate fingerprint does not match pairing URI".to_string());
-        }
+        let (mut tls, link, peer_fp) = connect_to_endpoints(
+            &endpoints,
+            self.inner.client_cfg.clone(),
+            expected_fp.as_deref(),
+        )
+        .await?;
+        let peer_ip = tls.get_ref().0.peer_addr().map(|addr| addr.ip());
 
         self.inner.reload_peers().await;
         let already_trusted = self.inner.peers.read().await.find_by_fp(&peer_fp).is_some();
@@ -175,7 +175,7 @@ impl DroplineNode {
             }
         }
 
-        let trusted = TrustedPeer {
+        let mut trusted = TrustedPeer {
             device_id: peer_fp[..16].to_string(),
             name: name.clone(),
             os,
@@ -186,6 +186,7 @@ impl DroplineNode {
                     .find(|e| e.kind == LinkKind::Lan || e.kind == LinkKind::Direct)
                     .map(|e| e.host.clone())
             }),
+            direct_ip: None,
             tailscale_ip: tailscale_ip.or_else(|| {
                 endpoints
                     .iter()
@@ -196,6 +197,9 @@ impl DroplineNode {
             port,
             paired_at_ms: unix_now_ms(),
         };
+        if let Ok(ip) = peer_ip {
+            trusted.remember_address(ip);
+        }
         self.inner
             .update_peers(|store| store.upsert(trusted.clone()))
             .await?;

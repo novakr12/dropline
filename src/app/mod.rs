@@ -4,12 +4,15 @@ use crate::dialogs::{pick_files_dialog, pick_folder_dialog};
 use crate::icons::load_window_icon;
 use crate::qr_widget::render_qr_handle;
 use crate::theme::{self, Palette};
+use crate::tray::{self, TrayEvent};
 use dropline_core::clipboard::{ClipboardPayload, read_clipboard, write_clipboard};
 use dropline_core::config::{Config, ThemeMode};
 use dropline_core::discovery::TailscaleSelf;
 use dropline_core::identity::qr_matrix;
-use dropline_core::node::{DroplineNode, NodeEvent, PairProgress, PairStage, PendingRequest};
-use dropline_core::notify::{open_path_in_file_manager, validate_open_url};
+use dropline_core::node::{
+    DroplineNode, NodeEvent, PairProgress, PairStage, PendingKind, PendingRequest,
+};
+use dropline_core::notify::{open_path_in_file_manager, send_notification, validate_open_url};
 use dropline_core::{ActivityItem, DiscoveredPeer, TransferProgress, detect_local_ipv4};
 use iced::event::{self, Event, Status};
 use iced::futures::{SinkExt, Stream};
@@ -44,6 +47,10 @@ impl Tab {
 #[derive(Debug, Clone)]
 pub enum Message {
     Node(NodeEvent),
+    Tray(TrayEvent),
+    WindowOpened(window::Id),
+    CloseRequested(window::Id),
+    WindowClosed(window::Id),
     SelectTab(Tab),
     Frame(Instant),
     WindowEvent(Event),
@@ -114,6 +121,7 @@ impl DropBatch {
 
 pub struct DroplineApp {
     pub(super) node: DroplineNode,
+    window_id: Option<window::Id>,
     pub(super) tab: Tab,
     pub(super) tab_pos: f32,
     tab_target: f32,
@@ -141,13 +149,14 @@ pub struct DroplineApp {
 }
 
 impl DroplineApp {
-    pub fn boot(node: DroplineNode, initial_cfg: Config) -> (Self, Task<Message>) {
+    pub fn boot(node: DroplineNode, initial_cfg: Config, hidden: bool) -> (Self, Task<Message>) {
         let port_input = initial_cfg.port.to_string();
         let download_dir_input = initial_cfg.download_dir.to_string_lossy().into_owned();
         let (cached_theme, cached_palette) =
             theme::resolve_theme(initial_cfg.theme, &initial_cfg.accent_hex);
-        let app = Self {
+        let mut app = Self {
             node: node.clone(),
+            window_id: None,
             tab: Tab::Devices,
             tab_pos: 0.0,
             tab_target: 0.0,
@@ -190,7 +199,32 @@ impl DroplineApp {
             },
         );
 
-        (app, init)
+        if hidden {
+            return (app, init);
+        }
+        let open = app.show_window();
+        (app, Task::batch([open, init]))
+    }
+
+    fn show_window(&mut self) -> Task<Message> {
+        let cannot_raise =
+            cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if let Some(id) = self.window_id
+            && !cannot_raise
+        {
+            return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
+        }
+        let (id, opened) = window::open(window_settings());
+        let close_old = self.window_id.replace(id).map(window::close);
+        Task::batch([
+            opened.map(Message::WindowOpened),
+            close_old.unwrap_or_else(Task::none),
+        ])
+    }
+
+    fn hide_window(&mut self) -> Task<Message> {
+        self.drag_active = false;
+        self.window_id.take().map_or_else(Task::none, window::close)
     }
 
     fn refresh_theme_cache(&mut self) {
@@ -265,7 +299,30 @@ impl DroplineApp {
                 self.set_pairing_uri(uri);
                 Task::none()
             }
+            Message::Tray(TrayEvent::Open) | Message::Node(NodeEvent::ShowWindow) => {
+                self.show_window()
+            }
+            Message::Tray(TrayEvent::Quit) => iced::exit(),
+            Message::WindowOpened(id) => window::gain_focus(id),
+            Message::CloseRequested(id) if self.window_id == Some(id) => {
+                if tray::is_ready() {
+                    self.hide_window()
+                } else {
+                    iced::exit()
+                }
+            }
+            Message::CloseRequested(id) => window::close(id),
+            Message::WindowClosed(id) => {
+                if self.window_id == Some(id) {
+                    self.window_id = None;
+                    if !tray::is_ready() {
+                        return iced::exit();
+                    }
+                }
+                Task::none()
+            }
             Message::Node(ev) => match ev {
+                NodeEvent::ShowWindow => Task::none(),
                 NodeEvent::PeersUpdated(list) => {
                     self.peers = list;
                     if self
@@ -283,8 +340,20 @@ impl DroplineApp {
                     Task::none()
                 }
                 NodeEvent::IncomingRequest(req) => {
+                    let show = if self.window_id.is_none() {
+                        if self.cfg.notifications {
+                            let wants = match req.kind {
+                                PendingKind::Pair | PendingKind::ConfirmPair => "wants to pair",
+                                PendingKind::FileOffer { .. } => "wants to send you files",
+                            };
+                            send_notification("Dropline", &format!("{} {wants}", req.peer_name));
+                        }
+                        self.show_window()
+                    } else {
+                        Task::none()
+                    };
                     self.pending.push(req);
-                    Task::none()
+                    show
                 }
                 NodeEvent::RequestResolved(id) => {
                     self.pending.retain(|r| r.id != id);
@@ -706,6 +775,9 @@ impl DroplineApp {
         let mut subs = vec![
             Subscription::run_with(NodeSub(self.node.clone()), node_event_stream)
                 .map(Message::Node),
+            Subscription::run(tray_event_stream).map(Message::Tray),
+            window::close_requests().map(Message::CloseRequested),
+            window::close_events().map(Message::WindowClosed),
             event::listen_with(|ev, status, _| match ev {
                 Event::Window(
                     window::Event::FileHovered(_)
@@ -748,9 +820,23 @@ impl DroplineApp {
         Subscription::batch(subs)
     }
 
-    pub fn theme(&self) -> Theme {
+    pub fn title(&self, _id: window::Id) -> String {
+        "Dropline".to_string()
+    }
+
+    pub fn theme(&self, _id: window::Id) -> Theme {
         self.cached_theme.clone()
     }
+}
+
+fn tray_event_stream() -> impl Stream<Item = TrayEvent> + use<> {
+    iced::stream::channel(8, async move |mut output| {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tray::start(tx).await;
+        while let Some(event) = rx.recv().await {
+            let _ = output.send(event).await;
+        }
+    })
 }
 
 #[derive(Clone)]
@@ -778,31 +864,36 @@ fn node_event_stream(sub: &NodeSub) -> impl Stream<Item = NodeEvent> + use<> {
     })
 }
 
-pub fn run_gui(node: DroplineNode, cfg: Config) -> iced::Result {
-    let icon = load_window_icon();
-    let app_node = node.clone();
-    iced::application(
-        move || DroplineApp::boot(app_node.clone(), cfg.clone()),
-        DroplineApp::update,
-        DroplineApp::view,
-    )
-    .title("Dropline")
-    .theme(DroplineApp::theme)
-    .subscription(DroplineApp::subscription)
-    .window(window::Settings {
+fn window_settings() -> window::Settings {
+    window::Settings {
         size: Size::new(720.0, 560.0),
         min_size: Some(Size::new(620.0, 480.0)),
         position: window::Position::Centered,
         resizable: true,
-        icon,
+        icon: load_window_icon(),
+        exit_on_close_request: false,
         #[cfg(target_os = "linux")]
         platform_specific: window::settings::PlatformSpecific {
             application_id: "io.github.novakr12.Dropline".to_string(),
             ..Default::default()
         },
         ..window::Settings::default()
-    })
-    .run()
+    }
+}
+
+pub fn run_gui(node: DroplineNode, cfg: Config, hidden: bool) -> iced::Result {
+    node.allow_showing_window();
+    let result = iced::daemon(
+        move || DroplineApp::boot(node.clone(), cfg.clone(), hidden),
+        DroplineApp::update,
+        DroplineApp::view,
+    )
+    .title(DroplineApp::title)
+    .theme(DroplineApp::theme)
+    .subscription(DroplineApp::subscription)
+    .run();
+    tray::shutdown();
+    result
 }
 
 #[cfg(test)]

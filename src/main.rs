@@ -3,15 +3,16 @@ mod dialogs;
 mod icons;
 mod qr_widget;
 mod theme;
+mod tray;
 
 use dropline_core::clipboard::{ClipboardPayload, read_clipboard};
 use dropline_core::config::default_config_dir;
 use dropline_core::identity::render_qr_terminal;
-use dropline_core::node::{DroplineNode, NodeEvent, PendingKind};
+use dropline_core::node::{DroplineNode, NodeEvent, PendingKind, show_running_window};
 use dropline_core::notify::send_notification;
 use dropline_core::{detect_local_ipv4, short_fingerprint};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 fn print_help() {
@@ -20,7 +21,7 @@ fn print_help() {
 
 USAGE:
     dropline                                Launch desktop GUI
-    dropline --daemon                       Run headless receiver & clipboard sync
+    dropline --daemon                       Start in the tray, or headless without a desktop
     dropline qr                             Print pairing URI and terminal QR code
     dropline peers                          Discover and list peers (LAN + Tailscale)
     dropline pair <uri|host[:port]>         Pair with a remote device
@@ -74,6 +75,58 @@ async fn resolve_cli_peer(node: &DroplineNode, target: Option<&str>) -> Result<S
     }
 }
 
+fn has_desktop() -> bool {
+    !cfg!(target_os = "linux")
+        || ["WAYLAND_DISPLAY", "DISPLAY"]
+            .iter()
+            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+#[cfg(target_os = "windows")]
+fn close_own_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut process = 0u32;
+    unsafe {
+        if GetConsoleProcessList(&mut process, 1) == 1 {
+            FreeConsole();
+        }
+    }
+}
+
+fn run_desktop(
+    rt: &tokio::runtime::Runtime,
+    config_dir: &Path,
+    hidden: bool,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    close_own_console();
+
+    let started = rt.block_on(async {
+        match DroplineNode::start(config_dir.to_path_buf(), None, true, true).await {
+            Ok(node) => {
+                let cfg = node.config().await;
+                Ok(Some((node, cfg)))
+            }
+            Err(_) if !hidden && show_running_window(config_dir).await.is_ok() => Ok(None),
+            Err(e) => Err(e),
+        }
+    });
+    let Some((node, cfg)) = started.map_err(|e| {
+        let hint = "If Dropline is already running in the background, stop it first \
+                    (systemctl --user stop dropline).";
+        if !hidden {
+            send_notification("Dropline could not start", &format!("{e}. {hint}"));
+        }
+        format!("{e}\n{hint}")
+    })?
+    else {
+        return Ok(());
+    };
+    let result = app::run_gui(node.clone(), cfg, hidden);
+    node.shutdown();
+    result.map_err(|e| format!("GUI exited: {e}"))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(first) = args.first().map(String::as_str) {
@@ -104,43 +157,16 @@ fn main() {
 
     let config_dir = default_config_dir();
 
-    match args.first().map(String::as_str) {
-        None => {
-            let (node, cfg) = match rt.block_on(async {
-                let node = DroplineNode::start(config_dir, None, true, true).await?;
-                let cfg = node.config().await;
-                Ok::<_, String>((node, cfg))
-            }) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    let hint = "If the Dropline daemon or another window is running, stop it first \
-                                (systemctl --user stop dropline).";
-                    eprintln!("error: {e}\n{hint}");
-                    send_notification("Dropline could not start", &format!("{e}. {hint}"));
-                    std::process::exit(1);
-                }
-            };
-            if let Err(e) = app::run_gui(node.clone(), cfg) {
-                eprintln!("error: GUI exited: {e}");
-                node.shutdown();
-                std::process::exit(1);
-            }
-            node.shutdown();
-        }
-        Some("--daemon" | "daemon") => {
-            if let Err(e) = rt.block_on(run_daemon(config_dir)) {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            }
-        }
-        Some(cmd) => {
-            let cmd = cmd.to_string();
-            let rest = args[1..].to_vec();
-            if let Err(e) = rt.block_on(run_cli(config_dir, &cmd, &rest)) {
-                eprintln!("error: {e}");
-                std::process::exit(1);
-            }
-        }
+    let command = args.first().map(String::as_str);
+    let daemon = matches!(command, Some("--daemon" | "daemon"));
+    let result = match command {
+        Some(_) if daemon && !has_desktop() => rt.block_on(run_daemon(config_dir)),
+        Some(cmd) if !daemon => rt.block_on(run_cli(config_dir, cmd, &args[1..])),
+        _ => run_desktop(&rt, &config_dir, daemon),
+    };
+    if let Err(e) = result {
+        eprintln!("error: {e}");
+        std::process::exit(1);
     }
 }
 

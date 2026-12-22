@@ -47,6 +47,7 @@ impl TestNode {
             os: OsKind::Linux,
             fingerprint: other.fp(),
             lan_ip: Some("127.0.0.1".to_string()),
+            direct_ip: None,
             tailscale_ip: None,
             magic_dns: None,
             port: other.node.local_addr().port(),
@@ -438,4 +439,59 @@ fn macs_paired_with_an_older_version_stay_paired() {
 
     assert_eq!(peers[0].os, OsKind::MacOs);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn only_this_computer_can_bring_up_the_window() {
+    let (sender, receiver) = paired("show-window").await;
+    let mut cfg = receiver.node.config().await;
+    cfg.port = receiver.node.local_addr().port();
+    receiver.node.update_config(cfg).await.unwrap();
+    assert!(show_running_window(&receiver.dir).await.is_err());
+    receiver.node.allow_showing_window();
+    let mut events = receiver.node.subscribe();
+
+    let (_, mut tls, _) = sender.node.connect_verified(&receiver.fp()).await.unwrap();
+    write_envelope(&mut tls, &Envelope::ShowWindow)
+        .await
+        .unwrap();
+    let refused = DroplineNode::expect_ack(&mut tls, "show").await;
+    assert_eq!(refused.unwrap_err(), "no window to show");
+    assert!(events.try_recv().is_err());
+
+    show_running_window(&receiver.dir).await.unwrap();
+    assert!(matches!(events.try_recv(), Ok(NodeEvent::ShowWindow)));
+}
+
+#[tokio::test]
+async fn address_that_worked_is_kept_when_the_home_address_is_unreachable() {
+    let (sender, receiver) = paired("vpn-address").await;
+    let mut hello = sender.node.inner.our_hello().await;
+    if let Envelope::Hello { lan_ip, .. } = &mut hello {
+        *lan_ip = Some("192.0.2.1".to_string());
+    }
+    let (_, mut tls, _) = sender.node.connect_verified(&receiver.fp()).await.unwrap();
+    write_envelope(&mut tls, &hello).await.unwrap();
+    read_envelope(&mut tls).await.unwrap();
+    tokio::time::timeout(WAIT, async {
+        while load_peers_from(&receiver.dir).unwrap().peers[0]
+            .direct_ip
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let saved = load_peers_from(&receiver.dir).unwrap().peers.remove(0);
+    let hosts: Vec<_> = saved.endpoints().into_iter().map(|e| e.host).collect();
+    assert_eq!(hosts, ["192.0.2.1", "127.0.0.1"]);
+    receiver.node.inner.discovered.write().await.clear();
+    let file = receiver.file("out", "a.txt", b"hi");
+    receiver
+        .node
+        .send_files(&sender.fp(), vec![file])
+        .await
+        .unwrap();
 }

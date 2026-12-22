@@ -24,7 +24,7 @@ bash packaging/linux/build-tarball.sh 0.1.0 target/release dist/linux
 
 ## 2. Systemd User Service (Optional)
 
-Packages install `dropline.service` to `/usr/lib/systemd/user/dropline.service`. Enable it to run the headless receiver and clipboard sync in the background:
+Packages install `dropline.service` to `/usr/lib/systemd/user/dropline.service`. Enable it to start Dropline in the tray when you sign in (headless without a desktop):
 
 ```bash
 systemctl --user enable --now dropline.service

@@ -7,6 +7,7 @@ use iced::font::{self, Font};
 use iced::widget::{
     Space, button, checkbox, column, container, image, row, scrollable, stack, text, text_input,
 };
+use iced::window;
 use iced::{Alignment, ContentFit, Element, Length, Padding};
 
 fn semibold() -> Font {
@@ -31,7 +32,7 @@ fn rule<'a>(palette: Palette) -> Element<'a, Message> {
 }
 
 impl DroplineApp {
-    pub fn view(&self) -> Element<'_, Message> {
+    pub fn view(&self, _id: window::Id) -> Element<'_, Message> {
         let palette = self.cached_palette;
 
         let header = self.view_header(palette);

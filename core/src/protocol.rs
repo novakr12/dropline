@@ -94,6 +94,7 @@ pub enum Envelope {
     },
     Ping,
     Pong,
+    ShowWindow,
 }
 
 pub async fn write_envelope<W: AsyncWrite + Unpin>(

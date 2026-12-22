@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.6
+Version:        0.1.7
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -76,6 +76,12 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Tue Dec 22 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.7-1
+- Add a tray icon and keep receiving after the window is closed
+- Open the running copy instead of showing an error
+- Keep devices reachable over VPNs such as WireGuard and ZeroTier
+- Stop lag when switching tabs quickly and keep saved files private to the user
+
 * Tue Dec 22 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.6-1
 - Fix files being overwritten or mixed up when several devices send at once
 - Show why a transfer failed, clean up unfinished files, back up damaged settings

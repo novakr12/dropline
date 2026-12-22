@@ -6,16 +6,18 @@ Fast, local-first cross-device file drop, clipboard sync, and link/note pusher o
 
 - **Zero-cloud mutual TLS** (1.3, or 1.2 with Android 9 and older) with pinned self-signed device certificates and 6-digit SAS pairing codes
 - **Dual-path discovery**: automatic mDNS (`_dropline._tcp.local.`) on LAN plus `tailscale status --json` peer probing with automatic LAN-first, Tailscale-fallback routing
+- **Works over other VPNs** such as WireGuard and ZeroTier: pair once using the device's VPN address and Dropline remembers it
 - **Chunked file streaming** with SHA-256 verification, path-traversal protection, and atomic `.part` commits
 - **Clipboard sync** for text and PNG images (`wl-paste`/`wl-copy` on Wayland, `arboard` fallback) with loop prevention
 - **Push URLs & notes** to paired devices (`http://` and `https://` validated)
+- **System tray**: closing the window keeps Dropline receiving in the background; quit from the tray menu (GNOME needs the AppIndicator extension, otherwise closing the window quits)
 - **GUI + CLI + headless daemon** sharing a single binary
 
 ## Usage
 
 ```bash
 dropline                        # Launch desktop GUI
-dropline --daemon               # Headless receiver & clipboard sync
+dropline --daemon               # Start in the tray, or headless without a desktop
 dropline qr                     # Show pairing URI and terminal QR code
 dropline peers                  # List paired and discovered peers
 dropline pair <uri|host[:port]> # Pair with a device

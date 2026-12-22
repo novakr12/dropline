@@ -10,7 +10,7 @@ use crate::config::{
 };
 use crate::discovery::{TailscaleSelf, connect_to_endpoints};
 use crate::identity::{DeviceIdentity, PairingInfo, load_or_create_identity};
-use crate::protocol::{Envelope, FileMeta, read_envelope};
+use crate::protocol::{Envelope, FileMeta, read_envelope, write_envelope};
 use crate::tls::{build_client_config, build_server_config};
 use crate::{
     ActivityItem, ActivityKind, DiscoveredPeer, LinkKind, OsKind, PROTOCOL_VERSION, PeerEndpoint,
@@ -19,9 +19,9 @@ use crate::{
 use rustls::{ClientConfig, ServerConfig};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, oneshot, watch};
@@ -74,6 +74,7 @@ pub enum NodeEvent {
     ActivityAdded(ActivityItem),
     TailscaleUpdated(Option<TailscaleSelf>),
     StatusNotice(String),
+    ShowWindow,
 }
 
 pub(crate) struct SharedState {
@@ -89,6 +90,7 @@ pub(crate) struct SharedState {
     pub pending: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     pub clipboard_guard: Mutex<ClipboardGuard>,
     pub conn_semaphore: Arc<Semaphore>,
+    has_window: AtomicBool,
     next_id: AtomicU64,
     events: broadcast::Sender<NodeEvent>,
     refresh_tx: watch::Sender<u64>,
@@ -369,6 +371,7 @@ impl DroplineNode {
             pending: Mutex::new(HashMap::new()),
             clipboard_guard: Mutex::new(ClipboardGuard::default()),
             conn_semaphore: Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS)),
+            has_window: AtomicBool::new(false),
             next_id: AtomicU64::new(1),
             events,
             refresh_tx,
@@ -399,6 +402,10 @@ impl DroplineNode {
         }
 
         Ok(Self { inner })
+    }
+
+    pub fn allow_showing_window(&self) {
+        self.inner.has_window.store(true, Ordering::Relaxed);
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -528,11 +535,8 @@ impl DroplineNode {
         peer_fp: &str,
     ) -> Result<(String, TlsStream<TcpStream>, LinkKind), String> {
         let (peer_name, endpoints) = self.resolve_peer_endpoints(peer_fp).await?;
-        let (tls, link, actual_fp) =
-            connect_to_endpoints(&endpoints, self.inner.client_cfg.clone()).await?;
-        if !actual_fp.eq_ignore_ascii_case(peer_fp) {
-            return Err("peer certificate fingerprint mismatch".to_string());
-        }
+        let (tls, link, _) =
+            connect_to_endpoints(&endpoints, self.inner.client_cfg.clone(), Some(peer_fp)).await?;
         Ok((peer_name, tls, link))
     }
 
@@ -555,6 +559,23 @@ impl DroplineNode {
     pub fn shutdown(&self) {
         let _ = self.inner.shutdown_tx.send(true);
     }
+}
+
+pub async fn show_running_window(config_dir: &Path) -> Result<(), String> {
+    let identity = load_or_create_identity(config_dir)?;
+    let endpoint = PeerEndpoint {
+        host: "127.0.0.1".to_string(),
+        port: load_config_from(config_dir).port,
+        kind: LinkKind::Direct,
+    };
+    let (mut tls, _, _) = connect_to_endpoints(
+        &[endpoint],
+        build_client_config(&identity)?,
+        Some(&identity.fingerprint),
+    )
+    .await?;
+    write_envelope(&mut tls, &Envelope::ShowWindow).await?;
+    DroplineNode::expect_ack(&mut tls, "show window").await
 }
 
 pub fn parse_host_port(raw: &str, default_port: u16) -> Result<(String, u16), String> {
@@ -904,6 +925,7 @@ mod tests {
                 kind: LinkKind::Direct,
             }],
             node_c.inner.client_cfg.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -930,6 +952,7 @@ mod tests {
                 kind: LinkKind::Direct,
             }],
             node_c.inner.client_cfg.clone(),
+            None,
         )
         .await
         .unwrap();
@@ -1002,6 +1025,7 @@ mod tests {
             os: OsKind::Linux,
             fingerprint: c.repeat(64),
             lan_ip: None,
+            direct_ip: None,
             tailscale_ip: None,
             magic_dns: None,
             port: 1,

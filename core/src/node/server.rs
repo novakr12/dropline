@@ -13,6 +13,7 @@ use crate::{
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -119,6 +120,15 @@ async fn handle_connection(
         Envelope::Ping => {
             write_envelope(&mut tls, &Envelope::Pong).await?;
         }
+        Envelope::ShowWindow => {
+            let allowed =
+                peer_fp == state.identity.fingerprint && state.has_window.load(Ordering::Relaxed);
+            if allowed {
+                state.emit(NodeEvent::ShowWindow);
+            }
+            let reason = (!allowed).then(|| "no window to show".to_string());
+            send_ack(&mut tls, allowed, reason).await?;
+        }
         Envelope::Hello {
             device_id,
             name,
@@ -160,6 +170,7 @@ async fn handle_connection(
                     tp.magic_dns = magic_dns;
                     changed = true;
                 }
+                changed |= tp.remember_address(remote_addr.ip());
                 if tp.name != name || tp.port != port {
                     tp.name = name;
                     tp.port = port;
@@ -225,17 +236,19 @@ async fn handle_connection(
             };
             let cfg = state.config.read().await.clone();
             if accepted {
-                let peer = TrustedPeer {
+                let mut peer = TrustedPeer {
                     device_id: peer_fp[..16].to_string(),
                     name: name.clone(),
                     os,
                     fingerprint: peer_fp.clone(),
                     lan_ip: lan_ip.or_else(|| Some(remote_addr.ip().to_string())),
+                    direct_ip: None,
                     tailscale_ip,
                     magic_dns,
                     port,
                     paired_at_ms: unix_now_ms(),
                 };
+                peer.remember_address(remote_addr.ip());
                 let _ = state.update_peers(|store| store.upsert(peer)).await;
                 state.emit_activity(
                     &name,

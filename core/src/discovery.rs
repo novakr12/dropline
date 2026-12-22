@@ -232,6 +232,7 @@ impl MdnsService {
 pub async fn connect_to_endpoints(
     endpoints: &[PeerEndpoint],
     client_cfg: Arc<ClientConfig>,
+    expected_fp: Option<&str>,
 ) -> Result<(TlsStream<TcpStream>, LinkKind, String), String> {
     if endpoints.is_empty() {
         return Err("no reachable endpoints for peer".to_string());
@@ -290,6 +291,9 @@ pub async fn connect_to_endpoints(
 
         let (_, conn) = tls.get_ref();
         match peer_cert_fingerprint(conn.peer_certificates()) {
+            Ok(fp) if expected_fp.is_some_and(|want| !fp.eq_ignore_ascii_case(want)) => {
+                last_err = format!("{addr}: a different device answered");
+            }
             Ok(fp) => return Ok((tls, ep.kind, fp)),
             Err(e) => {
                 last_err = e;
@@ -314,7 +318,7 @@ pub async fn probe_endpoint(
     };
     let timeout = Duration::from_millis(700);
     let fut = async {
-        let (mut tls, _, fp) = connect_to_endpoints(&[ep], client_cfg).await?;
+        let (mut tls, _, fp) = connect_to_endpoints(&[ep], client_cfg, None).await?;
         write_envelope(&mut tls, our_hello).await?;
         let reply = read_envelope(&mut tls).await?;
         Ok::<_, String>((reply, fp))

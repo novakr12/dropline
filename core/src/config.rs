@@ -2,6 +2,7 @@ use crate::{
     DEFAULT_PORT, LinkKind, OsKind, PeerEndpoint, atomic_write, default_hostname, unix_now_ms,
 };
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -54,6 +55,8 @@ pub struct TrustedPeer {
     pub os: OsKind,
     pub fingerprint: String,
     pub lan_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_ip: Option<String>,
     pub tailscale_ip: Option<String>,
     pub magic_dns: Option<String>,
     pub port: u16,
@@ -61,6 +64,15 @@ pub struct TrustedPeer {
 }
 
 impl TrustedPeer {
+    pub fn remember_address(&mut self, ip: IpAddr) -> bool {
+        let ip = Some(ip.to_string());
+        if [&self.lan_ip, &self.direct_ip, &self.tailscale_ip].contains(&&ip) {
+            return false;
+        }
+        self.direct_ip = ip;
+        true
+    }
+
     pub fn endpoints(&self) -> Vec<PeerEndpoint> {
         let mut out = Vec::new();
         if let Some(ip) = self.lan_ip.as_deref().filter(|s| !s.is_empty()) {
@@ -68,6 +80,13 @@ impl TrustedPeer {
                 host: ip.to_string(),
                 port: self.port,
                 kind: LinkKind::Lan,
+            });
+        }
+        if let Some(ip) = self.direct_ip.as_deref() {
+            out.push(PeerEndpoint {
+                host: ip.to_string(),
+                port: self.port,
+                kind: LinkKind::Direct,
             });
         }
         if let Some(ip) = self.tailscale_ip.as_deref().filter(|s| !s.is_empty()) {
@@ -112,6 +131,9 @@ impl PeerStore {
         if let Some(existing) = self.find_by_fp_mut(&peer.fingerprint) {
             if peer.lan_ip.is_some() {
                 existing.lan_ip = peer.lan_ip;
+            }
+            if peer.direct_ip.is_some() {
+                existing.direct_ip = peer.direct_ip;
             }
             if peer.tailscale_ip.is_some() {
                 existing.tailscale_ip = peer.tailscale_ip;
