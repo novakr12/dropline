@@ -1,5 +1,6 @@
 [workspace]
 members = [".", "core"]
+exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
@@ -37,3 +38,6 @@ ashpd = { version = "0.14", default-features = false, features = ["tokio", "file
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[patch.crates-io]
+iced_tiny_skia = { path = "vendor/iced_tiny_skia" }
