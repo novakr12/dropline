@@ -65,16 +65,35 @@ pub fn load_or_create_identity(config_dir: &Path) -> Result<DeviceIdentity, Stri
     Ok(DeviceIdentity::from_der(cert_der, key_der))
 }
 
-/// Deterministic symmetric 6-digit Short Authentication String (SAS) code.
-pub fn sas_code(fp_a: &str, fp_b: &str) -> String {
-    let a = fp_a.trim().to_ascii_lowercase();
-    let b = fp_b.trim().to_ascii_lowercase();
-    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-    let mut hasher = Sha256::new();
-    hasher.update(lo.as_bytes());
-    hasher.update(b":");
-    hasher.update(hi.as_bytes());
-    let digest = hasher.finalize();
+pub fn random_nonce() -> Result<String, String> {
+    let mut buf = [0u8; 32];
+    crate::tls::crypto_provider()
+        .secure_random
+        .fill(&mut buf)
+        .map_err(|_| "system random generator failed".to_string())?;
+    Ok(crate::bytes_to_hex(&buf))
+}
+
+pub fn pair_commitment(initiator_fp: &str, responder_fp: &str, initiator_nonce: &str) -> String {
+    sha256_hex(
+        format!("dropline-pair-commit-v2:{initiator_fp}:{responder_fp}:{initiator_nonce}")
+            .as_bytes(),
+    )
+}
+
+/// 6-digit Short Authentication String (SAS) both users compare while pairing.
+pub fn sas_code(
+    initiator_fp: &str,
+    responder_fp: &str,
+    initiator_nonce: &str,
+    responder_nonce: &str,
+) -> String {
+    let digest = Sha256::digest(
+        format!(
+            "dropline-sas-v2:{initiator_fp}:{responder_fp}:{initiator_nonce}:{responder_nonce}"
+        )
+        .as_bytes(),
+    );
     let val = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
     format!("{:03} {:03}", val / 1000, val % 1000)
 }

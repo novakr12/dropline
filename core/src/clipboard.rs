@@ -1,13 +1,12 @@
 use crate::protocol::ClipboardKind;
-use crate::{MAX_CLIPBOARD_BYTES, sha256_hex, unix_now_ms};
+use crate::{MAX_CLIPBOARD_BYTES, sha256_hex};
 use std::time::{Duration, Instant};
 
 /// Ignore remotely pushed clipboard payloads older than 2 minutes.
-pub const CLIPBOARD_STALE_MS: u64 = 120_000;
 /// Cap automatically broadcast clipboard PNGs at 4 MiB (manual sends still allow 16 MiB).
 pub const MAX_AUTO_SYNC_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
-/// Returns true if Wayland clipboard MIME types indicate concealed password-manager content.
+/// Returns true if the offered clipboard types (Wayland or X11) indicate concealed password-manager content.
 pub fn is_sensitive_wayland_types(types: &str) -> bool {
     types.lines().any(|raw| {
         let lower = raw.trim().to_ascii_lowercase();
@@ -61,12 +60,12 @@ impl ClipboardPayload {
     }
 }
 
-/// Prevents clipboard echo loops and rejects stale/older remote writes.
+/// Prevents clipboard echo loops and keeps slow remote writes from replacing newer local copies.
 #[derive(Debug, Default)]
 pub struct ClipboardGuard {
     last_hash: Option<String>,
     last_remote_write: Option<Instant>,
-    last_local_change_ms: u64,
+    last_local_change: Option<Instant>,
 }
 
 impl ClipboardGuard {
@@ -85,39 +84,24 @@ impl ClipboardGuard {
             return false;
         }
         self.last_hash = Some(hash.to_string());
-        self.last_local_change_ms = unix_now_ms();
+        self.last_local_change = Some(Instant::now());
         true
     }
 
-    /// Returns true if an incoming remote clipboard payload should overwrite the local clipboard.
-    pub fn should_accept_remote(&self, hash: &str, copied_at_ms: Option<u64>, now_ms: u64) -> bool {
-        if self.last_hash.as_deref() == Some(hash) {
-            return false;
-        }
-        if let Some(ts) = copied_at_ms {
-            if now_ms.saturating_sub(ts) > CLIPBOARD_STALE_MS {
-                return false;
-            }
-            if self.last_local_change_ms > 0 && ts.saturating_add(2_000) < self.last_local_change_ms
-            {
-                return false;
-            }
-        }
-        true
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_last_local_change_ms(&mut self, ms: u64) {
-        self.last_local_change_ms = ms;
+    /// Returns true if a remote clipboard payload that began arriving at `arrived` should
+    /// overwrite the local clipboard. Only our own clock is used; device clocks may disagree.
+    pub fn should_accept_remote(&self, hash: &str, arrived: Instant) -> bool {
+        self.last_hash.as_deref() != Some(hash)
+            && self.last_local_change.is_none_or(|t| t <= arrived)
     }
 }
 
 pub fn read_clipboard() -> Option<ClipboardPayload> {
     #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && let Some(payload) = read_wayland_clipboard()
+        && let Ok(found) = read_wayland_clipboard()
     {
-        return Some(payload);
+        return found;
     }
     read_arboard_clipboard()
 }
@@ -136,11 +120,14 @@ pub fn write_clipboard(payload: &ClipboardPayload) -> Result<(), String> {
 /// Async clipboard read with a timeout so a hung clipboard owner cannot stall a worker.
 pub async fn read_clipboard_async() -> Option<ClipboardPayload> {
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && let Ok(Some(payload)) =
-            tokio::time::timeout(Duration::from_millis(1500), read_wayland_clipboard_async()).await
-    {
-        return Some(payload);
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        match tokio::time::timeout(Duration::from_millis(1500), read_wayland_clipboard_async())
+            .await
+        {
+            Ok(Ok(found)) => return found,
+            Ok(Err(WlPasteMissing)) => {}
+            Err(_) => return None,
+        }
     }
     tokio::time::timeout(
         Duration::from_millis(1500),
@@ -163,7 +150,10 @@ pub async fn write_clipboard_async(payload: ClipboardPayload) -> Result<(), Stri
 }
 
 #[cfg(target_os = "linux")]
-async fn read_wayland_clipboard_async() -> Option<ClipboardPayload> {
+struct WlPasteMissing;
+
+#[cfg(target_os = "linux")]
+async fn read_wayland_clipboard_async() -> Result<Option<ClipboardPayload>, WlPasteMissing> {
     let types_out = tokio::process::Command::new("wl-paste")
         .arg("--list-types")
         .stdin(std::process::Stdio::null())
@@ -171,13 +161,13 @@ async fn read_wayland_clipboard_async() -> Option<ClipboardPayload> {
         .kill_on_drop(true)
         .output()
         .await
-        .ok()?;
+        .map_err(|_| WlPasteMissing)?;
     if !types_out.status.success() {
-        return None;
+        return Ok(None);
     }
     let types = String::from_utf8_lossy(&types_out.stdout);
     if is_sensitive_wayland_types(&types) {
-        return None;
+        return Ok(None);
     }
     if types.lines().any(|t| t.trim() == "image/png") {
         let img = tokio::process::Command::new("wl-paste")
@@ -187,10 +177,10 @@ async fn read_wayland_clipboard_async() -> Option<ClipboardPayload> {
             .kill_on_drop(true)
             .output()
             .await
-            .ok()?;
+            .map_err(|_| WlPasteMissing)?;
         if img.status.success() && !img.stdout.is_empty() && img.stdout.len() <= MAX_CLIPBOARD_BYTES
         {
-            return Some(ClipboardPayload::ImagePng(img.stdout));
+            return Ok(Some(ClipboardPayload::ImagePng(img.stdout)));
         }
     }
     if types.lines().any(|t| t.trim().starts_with("text/plain")) {
@@ -201,31 +191,31 @@ async fn read_wayland_clipboard_async() -> Option<ClipboardPayload> {
             .kill_on_drop(true)
             .output()
             .await
-            .ok()?;
+            .map_err(|_| WlPasteMissing)?;
         if txt.status.success() && !txt.stdout.is_empty() && txt.stdout.len() <= MAX_CLIPBOARD_BYTES
         {
-            return Some(ClipboardPayload::Text(
+            return Ok(Some(ClipboardPayload::Text(
                 String::from_utf8_lossy(&txt.stdout).into_owned(),
-            ));
+            )));
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
-fn read_wayland_clipboard() -> Option<ClipboardPayload> {
+fn read_wayland_clipboard() -> Result<Option<ClipboardPayload>, WlPasteMissing> {
     let types_out = std::process::Command::new("wl-paste")
         .arg("--list-types")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
-        .ok()?;
+        .map_err(|_| WlPasteMissing)?;
     if !types_out.status.success() {
-        return None;
+        return Ok(None);
     }
     let types = String::from_utf8_lossy(&types_out.stdout);
     if is_sensitive_wayland_types(&types) {
-        return None;
+        return Ok(None);
     }
     if types.lines().any(|t| t.trim() == "image/png") {
         let img = std::process::Command::new("wl-paste")
@@ -233,10 +223,10 @@ fn read_wayland_clipboard() -> Option<ClipboardPayload> {
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()
-            .ok()?;
+            .map_err(|_| WlPasteMissing)?;
         if img.status.success() && !img.stdout.is_empty() && img.stdout.len() <= MAX_CLIPBOARD_BYTES
         {
-            return Some(ClipboardPayload::ImagePng(img.stdout));
+            return Ok(Some(ClipboardPayload::ImagePng(img.stdout)));
         }
     }
     if types.lines().any(|t| t.trim().starts_with("text/plain")) {
@@ -245,14 +235,14 @@ fn read_wayland_clipboard() -> Option<ClipboardPayload> {
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()
-            .ok()?;
+            .map_err(|_| WlPasteMissing)?;
         if txt.status.success() && !txt.stdout.is_empty() && txt.stdout.len() <= MAX_CLIPBOARD_BYTES
         {
             let text = String::from_utf8_lossy(&txt.stdout).into_owned();
-            return Some(ClipboardPayload::Text(text));
+            return Ok(Some(ClipboardPayload::Text(text)));
         }
     }
-    None
+    Ok(None)
 }
 
 #[cfg(target_os = "linux")]
@@ -300,7 +290,72 @@ fn is_windows_clipboard_sensitive() -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn x11_clipboard_types() -> Option<String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt, CreateWindowAux, WindowClass};
+
+    let (conn, screen) = x11rb::connect(None).ok()?;
+    let window = conn.generate_id().ok()?;
+    let root = conn.setup().roots.get(screen)?.root;
+    conn.create_window(
+        0,
+        window,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new(),
+    )
+    .ok()?;
+    let atom = |name: &[u8]| Some(conn.intern_atom(false, name).ok()?.reply().ok()?.atom);
+    let targets = atom(b"TARGETS")?;
+    conn.convert_selection(
+        window,
+        atom(b"CLIPBOARD")?,
+        targets,
+        targets,
+        x11rb::CURRENT_TIME,
+    )
+    .ok()?;
+    conn.flush().ok()?;
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let property = loop {
+        match conn.poll_for_event().ok()? {
+            Some(Event::SelectionNotify(e)) => break e.property,
+            Some(_) => {}
+            None if Instant::now() >= deadline => return None,
+            None => std::thread::sleep(Duration::from_millis(2)),
+        }
+    };
+    if property == x11rb::NONE {
+        return Some(String::new());
+    }
+    let reply = conn
+        .get_property(true, window, property, AtomEnum::ANY, 0, 1024)
+        .ok()?
+        .reply()
+        .ok()?;
+    let mut types = String::new();
+    for atom in reply.value32()? {
+        let name = conn.get_atom_name(atom).ok()?.reply().ok()?.name;
+        types.push_str(&String::from_utf8_lossy(&name));
+        types.push('\n');
+    }
+    Some(types)
+}
+
 fn read_arboard_clipboard() -> Option<ClipboardPayload> {
+    #[cfg(target_os = "linux")]
+    if x11_clipboard_types().is_none_or(|types| is_sensitive_wayland_types(&types)) {
+        return None;
+    }
     #[cfg(target_os = "windows")]
     if is_windows_clipboard_sensitive() {
         return None;
@@ -368,21 +423,18 @@ mod tests {
     }
 
     #[test]
-    fn guard_rejects_duplicate_stale_and_older_remote_clips() {
+    fn guard_rejects_duplicates_and_clips_older_than_a_local_copy() {
         let mut guard = ClipboardGuard::default();
-        let now = 500_000u64;
-        guard.record_remote_write("hash-a".to_string());
-        guard.set_last_local_change_ms(now - 10_000);
+        let before = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        assert!(guard.should_broadcast("local"));
+        let after = Instant::now();
 
-        // Duplicate rejected
-        assert!(!guard.should_accept_remote("hash-a", Some(now), now));
-        // Stale (> 2 min) rejected
-        assert!(!guard.should_accept_remote("hash-b", Some(now - CLIPBOARD_STALE_MS - 1), now));
-        // Older than local copy (beyond 2s skew margin) rejected
-        assert!(!guard.should_accept_remote("hash-b", Some(now - 15_000), now));
-        // Fresh copy accepted
-        assert!(guard.should_accept_remote("hash-b", Some(now - 1_000), now));
-        // Legacy peer without timestamp accepted if not duplicate
-        assert!(guard.should_accept_remote("hash-c", None, now));
+        assert!(!guard.should_accept_remote("local", after), "duplicate");
+        assert!(
+            !guard.should_accept_remote("remote", before),
+            "local copy is newer"
+        );
+        assert!(guard.should_accept_remote("remote", after));
     }
 }

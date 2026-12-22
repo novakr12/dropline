@@ -18,6 +18,7 @@ pub const DEFAULT_PORT: u16 = 42420;
 pub const MDNS_SERVICE_TYPE: &str = "_dropline._tcp.local.";
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
+pub const MAX_TRUSTED_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 pub const CHUNK_SIZE: usize = 256 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 

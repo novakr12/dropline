@@ -1,11 +1,15 @@
-use super::{DroplineNode, NodeEvent, PairProgress, PairStage, SharedState, parse_host_port};
+use super::{
+    DroplineNode, NodeEvent, PairProgress, PairStage, PendingKind, PendingRequest, SharedState,
+    parse_host_port,
+};
 use crate::clipboard::ClipboardPayload;
-use crate::config::{TrustedPeer, save_peers_to};
+use crate::config::TrustedPeer;
 use crate::discovery::connect_to_endpoints;
-use crate::identity::{PairingInfo, sas_code};
+use crate::identity::{PairingInfo, pair_commitment, random_nonce, sas_code};
 use crate::notify::validate_open_url;
 use crate::protocol::{
-    Envelope, FileMeta, hash_file, read_envelope, send_file_stream, write_envelope,
+    Envelope, FileMeta, hash_file, read_envelope, read_envelope_up_to, send_file_stream,
+    write_envelope,
 };
 use crate::{
     ActivityKind, DEFAULT_PORT, LinkKind, MAX_CLIPBOARD_BYTES, OsKind, PeerEndpoint,
@@ -96,7 +100,10 @@ impl DroplineNode {
             return Err("peer certificate fingerprint does not match pairing URI".to_string());
         }
 
-        let code = sas_code(&self.inner.identity.fingerprint, &peer_fp);
+        self.inner.reload_peers().await;
+        let already_trusted = self.inner.peers.read().await.find_by_fp(&peer_fp).is_some();
+        let our_fp = &self.inner.identity.fingerprint;
+        let nonce = random_nonce()?;
         let cfg = self.inner.config.read().await.clone();
         let ts = self.inner.tailscale_self.read().await.clone();
         let req = Envelope::PairRequest {
@@ -106,8 +113,19 @@ impl DroplineNode {
             lan_ip: self.inner.advertised_lan_ip(),
             tailscale_ip: ts.as_ref().and_then(|t| t.ip.clone()),
             magic_dns: ts.and_then(|t| t.magic_dns),
+            commitment: Some(pair_commitment(our_fp, &peer_fp, &nonce)),
         };
         write_envelope(&mut tls, &req).await?;
+
+        const OUTDATED: &str = "no pairing reply; update Dropline on the other device";
+        let reply = tokio::time::timeout(Duration::from_secs(10), read_envelope(&mut tls))
+            .await
+            .map_err(|_| OUTDATED.to_string())??;
+        let Envelope::PairNonce { nonce: peer_nonce } = reply else {
+            return Err(OUTDATED.to_string());
+        };
+        let code = sas_code(our_fp, &peer_fp, &nonce, &peer_nonce);
+        write_envelope(&mut tls, &Envelope::PairNonce { nonce }).await?;
 
         self.inner.emit(NodeEvent::PairProgress(Some(PairProgress {
             target: label,
@@ -136,6 +154,24 @@ impl DroplineNode {
             return Err(reason.unwrap_or_else(|| "pairing declined by peer".to_string()));
         }
 
+        if expected_fp.is_none() && !already_trusted {
+            self.inner.emit(NodeEvent::PairProgress(None));
+            let confirmed = self
+                .inner
+                .request_user_approval(PendingRequest {
+                    id: self.inner.next_uid(),
+                    peer_name: name.clone(),
+                    peer_os: os,
+                    peer_fp: peer_fp.clone(),
+                    sas_code: code.clone(),
+                    kind: PendingKind::ConfirmPair,
+                })
+                .await;
+            if !confirmed {
+                return Err("pairing cancelled: code not confirmed".to_string());
+            }
+        }
+
         let trusted = TrustedPeer {
             device_id: peer_fp[..16].to_string(),
             name: name.clone(),
@@ -157,11 +193,9 @@ impl DroplineNode {
             port,
             paired_at_ms: unix_now_ms(),
         };
-        {
-            let mut store = self.inner.peers.write().await;
-            store.upsert(trusted.clone());
-            save_peers_to(&self.inner.config_dir, &store)?;
-        }
+        self.inner
+            .update_peers(|store| store.upsert(trusted.clone()))
+            .await?;
 
         self.inner.emit_activity(
             &name,
@@ -185,7 +219,35 @@ impl DroplineNode {
         }
         let (peer_name, _) = self.resolve_peer_endpoints(peer_fp).await?;
         let transfer_id = format!("{:x}-{}", unix_now_ms(), self.inner.next_uid());
+        let files_total = paths.len();
+        let res = self
+            .send_files_inner(peer_fp, paths, transfer_id.clone(), peer_name.clone())
+            .await;
+        if let Err(err) = &res {
+            self.inner
+                .emit(NodeEvent::TransferUpdated(TransferProgress {
+                    transfer_id,
+                    peer_name,
+                    direction: TransferDirection::Send,
+                    current_file: String::new(),
+                    files_done: 0,
+                    files_total,
+                    bytes_done: 0,
+                    bytes_total: 0,
+                    finished: true,
+                    error: Some(err.clone()),
+                }));
+        }
+        res
+    }
 
+    async fn send_files_inner(
+        &self,
+        peer_fp: &str,
+        paths: Vec<PathBuf>,
+        transfer_id: String,
+        peer_name: String,
+    ) -> Result<Vec<String>, String> {
         self.inner
             .emit(NodeEvent::TransferUpdated(TransferProgress {
                 transfer_id: transfer_id.clone(),
@@ -226,9 +288,25 @@ impl DroplineNode {
             files: entries.iter().map(|(_, m)| m.clone()).collect(),
             total_bytes,
         };
-        write_envelope(&mut tls, &offer).await?;
-
-        match read_envelope(&mut tls).await? {
+        let offer_bytes = serde_json::to_vec(&offer).map_or(0, |v| v.len());
+        if offer_bytes > crate::MAX_TRUSTED_ENVELOPE_BYTES {
+            return Err("too many files for one transfer; send fewer at a time".to_string());
+        }
+        let reply = async {
+            write_envelope(&mut tls, &offer).await?;
+            tokio::time::timeout(Duration::from_secs(65), read_envelope(&mut tls))
+                .await
+                .map_err(|_| "timed out waiting for the peer to accept".to_string())?
+        }
+        .await
+        .map_err(|e| {
+            if offer_bytes > crate::MAX_ENVELOPE_BYTES {
+                format!("{e} (an older Dropline there can't take this many files; update it)")
+            } else {
+                e
+            }
+        })?;
+        match reply {
             Envelope::FileAccept { accepted: true, .. } => {}
             Envelope::FileAccept {
                 accepted: false,
@@ -280,26 +358,17 @@ impl DroplineNode {
             saved_paths,
             reason,
             ..
-        } = read_envelope(&mut tls).await?
+        } = tokio::time::timeout(
+            Duration::from_secs(65),
+            read_envelope_up_to(&mut tls, crate::MAX_TRUSTED_ENVELOPE_BYTES),
+        )
+        .await
+        .map_err(|_| "timed out waiting for transfer confirmation".to_string())??
         else {
             return Err("missing file completion confirmation".to_string());
         };
         if !ok {
-            let msg = reason.unwrap_or_else(|| "transfer failed on peer".to_string());
-            self.inner
-                .emit(NodeEvent::TransferUpdated(TransferProgress {
-                    transfer_id,
-                    peer_name,
-                    direction: TransferDirection::Send,
-                    current_file: String::new(),
-                    files_done: 0,
-                    files_total,
-                    bytes_done,
-                    bytes_total: total_bytes,
-                    finished: true,
-                    error: Some(msg.clone()),
-                }));
-            return Err(msg);
+            return Err(reason.unwrap_or_else(|| "transfer failed on peer".to_string()));
         }
 
         self.inner
@@ -345,7 +414,6 @@ impl DroplineNode {
             kind: payload.kind(),
             size: bytes.len() as u64,
             sha256: payload.sha256_hex(),
-            copied_at_ms: Some(unix_now_ms()),
         };
         write_envelope(&mut tls, &env).await?;
         tls.write_all(bytes)

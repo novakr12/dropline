@@ -1,9 +1,11 @@
 use super::{NodeEvent, PendingKind, PendingRequest, SharedState};
 use crate::clipboard::{ClipboardPayload, write_clipboard_async};
-use crate::config::{TrustedPeer, save_peers_to};
-use crate::identity::sas_code;
+use crate::config::TrustedPeer;
+use crate::identity::{pair_commitment, random_nonce, sas_code};
 use crate::notify::{open_url_safely, send_notification, validate_open_url};
-use crate::protocol::{ClipboardKind, Envelope, read_envelope, recv_file_stream, write_envelope};
+use crate::protocol::{
+    ClipboardKind, Envelope, read_envelope, read_envelope_up_to, recv_file_stream, write_envelope,
+};
 use crate::tls::peer_cert_fingerprint;
 use crate::{
     ActivityKind, LinkKind, MAX_CLIPBOARD_BYTES, OsKind, PeerEndpoint, TransferDirection,
@@ -67,6 +69,21 @@ async fn send_ack(
     write_envelope(tls, &Envelope::Ack { ok, reason }).await
 }
 
+async fn pair_response(state: &SharedState, accepted: bool, reason: Option<&str>) -> Envelope {
+    let name = state.config.read().await.device_name.clone();
+    let ts = state.tailscale_self.read().await.clone();
+    Envelope::PairResponse {
+        accepted,
+        name,
+        os: OsKind::detect(),
+        port: state.advertised_port().await,
+        lan_ip: state.advertised_lan_ip(),
+        tailscale_ip: ts.as_ref().and_then(|t| t.ip.clone()),
+        magic_dns: ts.and_then(|t| t.magic_dns),
+        reason: reason.map(ToString::to_string),
+    }
+}
+
 async fn handle_connection(
     state: Arc<SharedState>,
     mut tls: tokio_rustls::server::TlsStream<TcpStream>,
@@ -77,10 +94,19 @@ async fn handle_connection(
         peer_cert_fingerprint(conn.peer_certificates())?
     };
 
+    state.reload_peers().await;
     let trusted_opt = state.peers.read().await.find_by_fp(&peer_fp).cloned();
-    let msg = tokio::time::timeout(Duration::from_secs(15), read_envelope(&mut tls))
-        .await
-        .map_err(|_| "initial envelope timed out".to_string())??;
+    let limit = if trusted_opt.is_some() {
+        crate::MAX_TRUSTED_ENVELOPE_BYTES
+    } else {
+        crate::MAX_ENVELOPE_BYTES
+    };
+    let msg = tokio::time::timeout(
+        Duration::from_secs(15),
+        read_envelope_up_to(&mut tls, limit),
+    )
+    .await
+    .map_err(|_| "initial envelope timed out".to_string())??;
 
     match msg {
         Envelope::Ping => {
@@ -113,7 +139,7 @@ async fn handle_connection(
                     PeerEndpoint { host, port, kind },
                 )
                 .await;
-            if let Some(mut tp) = state.peers.read().await.find_by_fp(&peer_fp).cloned() {
+            if let Some(mut tp) = trusted_opt {
                 let mut changed = false;
                 if lan_ip.is_some() && tp.lan_ip != lan_ip {
                     tp.lan_ip = lan_ip;
@@ -133,9 +159,13 @@ async fn handle_connection(
                     changed = true;
                 }
                 if changed {
-                    let mut store = state.peers.write().await;
-                    store.upsert(tp);
-                    let _ = save_peers_to(&state.config_dir, &store);
+                    let _ = state
+                        .update_peers(|store| {
+                            if store.find_by_fp(&tp.fingerprint).is_some() {
+                                store.upsert(tp);
+                            }
+                        })
+                        .await;
                 }
             }
         }
@@ -146,8 +176,32 @@ async fn handle_connection(
             lan_ip,
             tailscale_ip,
             magic_dns,
+            commitment,
         } => {
-            let code = sas_code(&state.identity.fingerprint, &peer_fp);
+            let Some(commitment) = commitment else {
+                let reason = Some("update Dropline on this device to pair");
+                let reply = pair_response(&state, false, reason).await;
+                return write_envelope(&mut tls, &reply).await;
+            };
+            let our_fp = &state.identity.fingerprint;
+            let nonce = random_nonce()?;
+            write_envelope(
+                &mut tls,
+                &Envelope::PairNonce {
+                    nonce: nonce.clone(),
+                },
+            )
+            .await?;
+            let reveal = tokio::time::timeout(Duration::from_secs(15), read_envelope(&mut tls))
+                .await
+                .map_err(|_| "pairing nonce timed out".to_string())??;
+            let Envelope::PairNonce { nonce: peer_nonce } = reveal else {
+                return Err("unexpected pairing message".to_string());
+            };
+            if pair_commitment(&peer_fp, our_fp, &peer_nonce) != commitment {
+                return Err("pairing commitment mismatch".to_string());
+            }
+            let code = sas_code(&peer_fp, our_fp, &peer_nonce, &nonce);
             let accepted = if trusted_opt.is_some() {
                 true
             } else {
@@ -163,7 +217,6 @@ async fn handle_connection(
                     .await
             };
             let cfg = state.config.read().await.clone();
-            let ts = state.tailscale_self.read().await.clone();
             if accepted {
                 let peer = TrustedPeer {
                     device_id: peer_fp[..16].to_string(),
@@ -176,11 +229,7 @@ async fn handle_connection(
                     port,
                     paired_at_ms: unix_now_ms(),
                 };
-                {
-                    let mut store = state.peers.write().await;
-                    store.upsert(peer);
-                    let _ = save_peers_to(&state.config_dir, &store);
-                }
+                let _ = state.update_peers(|store| store.upsert(peer)).await;
                 state.emit_activity(
                     &name,
                     ActivityKind::Paired,
@@ -193,24 +242,9 @@ async fn handle_connection(
                 }
                 state.emit(NodeEvent::PeersUpdated(state.merged_peers().await));
             }
-            write_envelope(
-                &mut tls,
-                &Envelope::PairResponse {
-                    accepted,
-                    name: cfg.device_name,
-                    os: OsKind::detect(),
-                    port: state.advertised_port().await,
-                    lan_ip: state.advertised_lan_ip(),
-                    tailscale_ip: ts.as_ref().and_then(|t| t.ip.clone()),
-                    magic_dns: ts.and_then(|t| t.magic_dns),
-                    reason: if accepted {
-                        None
-                    } else {
-                        Some("pairing declined".to_string())
-                    },
-                },
-            )
-            .await?;
+            let reason = (!accepted).then_some("pairing declined");
+            let reply = pair_response(&state, accepted, reason).await;
+            write_envelope(&mut tls, &reply).await?;
         }
         Envelope::FileOffer {
             transfer_id,
@@ -232,7 +266,7 @@ async fn handle_connection(
                         peer_name: peer_name.clone(),
                         peer_os,
                         peer_fp: peer_fp.clone(),
-                        sas_code: sas_code(&state.identity.fingerprint, &peer_fp),
+                        sas_code: String::new(),
                         kind: PendingKind::FileOffer {
                             transfer_id: transfer_id.clone(),
                             files: files.clone(),
@@ -375,12 +409,8 @@ async fn handle_connection(
                 send_notification(&format!("From {peer_name}"), &summary);
             }
         }
-        Envelope::ClipboardPush {
-            kind,
-            size,
-            sha256,
-            copied_at_ms,
-        } => {
+        Envelope::ClipboardPush { kind, size, sha256 } => {
+            let arrived = std::time::Instant::now();
             let Some(peer) = trusted_opt else {
                 let _ = send_ack(&mut tls, false, Some("untrusted peer".to_string())).await;
                 return Ok(());
@@ -404,11 +434,11 @@ async fn handle_connection(
                 let _ = send_ack(&mut tls, false, Some("SHA-256 mismatch".to_string())).await;
                 return Ok(());
             }
-            let accept = state.clipboard_guard.lock().await.should_accept_remote(
-                &got_sha,
-                copied_at_ms,
-                unix_now_ms(),
-            );
+            let accept = state
+                .clipboard_guard
+                .lock()
+                .await
+                .should_accept_remote(&got_sha, arrived);
             if !accept {
                 send_ack(&mut tls, true, None).await?;
                 return Ok(());
@@ -488,6 +518,7 @@ async fn handle_connection(
         }
         Envelope::Ack { .. }
         | Envelope::Pong
+        | Envelope::PairNonce { .. }
         | Envelope::PairResponse { .. }
         | Envelope::FileAccept { .. }
         | Envelope::FileComplete { .. } => {}

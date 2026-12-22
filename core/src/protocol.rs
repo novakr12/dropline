@@ -1,10 +1,14 @@
 use crate::{
-    CHUNK_SIZE, MAX_ENVELOPE_BYTES, OsKind, bytes_to_hex, sanitize_rel_path, unique_dest_path,
+    CHUNK_SIZE, MAX_ENVELOPE_BYTES, MAX_TRUSTED_ENVELOPE_BYTES, OsKind, bytes_to_hex,
+    sanitize_rel_path, unique_dest_path,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +44,11 @@ pub enum Envelope {
         lan_ip: Option<String>,
         tailscale_ip: Option<String>,
         magic_dns: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commitment: Option<String>,
+    },
+    PairNonce {
+        nonce: String,
     },
     PairResponse {
         accepted: bool,
@@ -71,8 +80,6 @@ pub enum Envelope {
         kind: ClipboardKind,
         size: u64,
         sha256: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        copied_at_ms: Option<u64>,
     },
     OpenUrl {
         url: String,
@@ -93,11 +100,11 @@ pub async fn write_envelope<W: AsyncWrite + Unpin>(
     env: &Envelope,
 ) -> Result<(), String> {
     let payload = serde_json::to_vec(env).map_err(|e| format!("encode envelope: {e}"))?;
-    if payload.len() > MAX_ENVELOPE_BYTES {
+    if payload.len() > MAX_TRUSTED_ENVELOPE_BYTES {
         return Err(format!(
             "envelope exceeds max size ({} > {})",
             payload.len(),
-            MAX_ENVELOPE_BYTES
+            MAX_TRUSTED_ENVELOPE_BYTES
         ));
     }
     let mut frame = Vec::with_capacity(4 + payload.len());
@@ -115,13 +122,20 @@ pub async fn write_envelope<W: AsyncWrite + Unpin>(
 }
 
 pub async fn read_envelope<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Envelope, String> {
+    read_envelope_up_to(reader, MAX_ENVELOPE_BYTES).await
+}
+
+pub async fn read_envelope_up_to<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Envelope, String> {
     let mut len_buf = [0u8; 4];
     reader
         .read_exact(&mut len_buf)
         .await
         .map_err(|e| format!("read envelope len: {e}"))?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len == 0 || len > MAX_ENVELOPE_BYTES {
+    if len == 0 || len > max_bytes {
         return Err(format!("invalid envelope length: {len}"));
     }
     let mut buf = vec![0u8; len];
@@ -176,9 +190,9 @@ where
         if n == 0 {
             break;
         }
-        writer
-            .write_all(&buf[..n])
+        tokio::time::timeout(IDLE_TIMEOUT, writer.write_all(&buf[..n]))
             .await
+            .map_err(|_| "peer stopped receiving".to_string())?
             .map_err(|e| format!("send chunk: {e}"))?;
         sent += n as u64;
         on_chunk(n as u64);
@@ -233,9 +247,9 @@ where
     let stream_res: Result<(), String> = async {
         while remaining > 0 {
             let want = (remaining as usize).min(buf.len());
-            let n = reader
-                .read(&mut buf[..want])
+            let n = tokio::time::timeout(IDLE_TIMEOUT, reader.read(&mut buf[..want]))
                 .await
+                .map_err(|_| "peer stopped sending".to_string())?
                 .map_err(|e| format!("receive chunk: {e}"))?;
             if n == 0 {
                 return Err("unexpected EOF while receiving file".to_string());
@@ -282,4 +296,32 @@ where
     }
 
     Ok(final_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn large_envelopes_need_the_trusted_limit() {
+        let mut wire = Vec::new();
+        let text = "x".repeat(MAX_ENVELOPE_BYTES);
+        write_envelope(&mut wire, &Envelope::NotePush { text })
+            .await
+            .unwrap();
+        assert!(read_envelope(&mut wire.as_slice()).await.is_err());
+        let limit = MAX_TRUSTED_ENVELOPE_BYTES;
+        assert!(
+            read_envelope_up_to(&mut wire.as_slice(), limit)
+                .await
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn clipboard_timestamps_from_older_peers_are_ignored() {
+        let json =
+            r#"{"type":"clipboard_push","kind":"text","size":1,"sha256":"","copied_at_ms":1}"#;
+        assert!(serde_json::from_str::<Envelope>(json).is_ok());
+    }
 }

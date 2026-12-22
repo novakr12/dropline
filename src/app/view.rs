@@ -214,6 +214,9 @@ impl DroplineApp {
         for req in &self.pending {
             let detail = match &req.kind {
                 PendingKind::Pair => format!("Wants to pair  ·  SAS {}", req.sas_code),
+                PendingKind::ConfirmPair => {
+                    format!("Accept only if the other device shows SAS {}", req.sas_code)
+                }
                 PendingKind::FileOffer {
                     files, total_bytes, ..
                 } => {

@@ -30,6 +30,7 @@ const MAX_INBOUND_CONNECTIONS: usize = 32;
 #[derive(Debug, Clone)]
 pub enum PendingKind {
     Pair,
+    ConfirmPair,
     FileOffer {
         transfer_id: String,
         files: Vec<FileMeta>,
@@ -140,6 +141,25 @@ impl SharedState {
         } else {
             self.config.read().await.port
         }
+    }
+
+    pub(crate) async fn reload_peers(&self) {
+        let mut store = self.peers.write().await;
+        if let Some(disk) = load_peers_from(&self.config_dir) {
+            *store = disk;
+        }
+    }
+
+    pub(crate) async fn update_peers(
+        &self,
+        change: impl FnOnce(&mut PeerStore),
+    ) -> Result<(), String> {
+        let mut store = self.peers.write().await;
+        if let Some(disk) = load_peers_from(&self.config_dir) {
+            *store = disk;
+        }
+        change(&mut store);
+        save_peers_to(&self.config_dir, &store)
     }
 
     pub(crate) async fn our_hello(&self) -> Envelope {
@@ -311,7 +331,7 @@ impl DroplineNode {
         std::fs::create_dir_all(&config_dir).map_err(|e| format!("create config dir: {e}"))?;
         let identity = load_or_create_identity(&config_dir)?;
         let config = load_config_from(&config_dir);
-        let peers = load_peers_from(&config_dir);
+        let peers = load_peers_from(&config_dir).unwrap_or_default();
         let server_cfg = build_server_config(&identity)?;
         let client_cfg = build_client_config(&identity)?;
 
@@ -452,11 +472,11 @@ impl DroplineNode {
     }
 
     pub async fn unpair(&self, fingerprint: &str) -> Result<(), String> {
-        {
-            let mut store = self.inner.peers.write().await;
-            store.remove_by_fp(fingerprint);
-            save_peers_to(&self.inner.config_dir, &store)?;
-        }
+        self.inner
+            .update_peers(|store| {
+                store.remove_by_fp(fingerprint);
+            })
+            .await?;
         {
             let mut live = self.inner.discovered.write().await;
             if let Some(p) = live.get_mut(&fingerprint.to_ascii_lowercase()) {
@@ -513,7 +533,10 @@ impl DroplineNode {
         tls: &mut TlsStream<TcpStream>,
         op_name: &str,
     ) -> Result<(), String> {
-        match read_envelope(tls).await? {
+        let reply = tokio::time::timeout(Duration::from_secs(15), read_envelope(tls))
+            .await
+            .map_err(|_| format!("{op_name}: no reply from peer"))??;
+        match reply {
             Envelope::Ack { ok: true, .. } => Ok(()),
             Envelope::Ack {
                 ok: false, reason, ..
@@ -555,7 +578,7 @@ pub fn parse_host_port(raw: &str, default_port: u16) -> Result<(String, u16), St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::sas_code;
+    use crate::identity::{pair_commitment, sas_code};
     use crate::notify::validate_open_url;
     use crate::protocol::{ClipboardKind, write_envelope};
     use crate::{sanitize_rel_path, sha256_hex, unique_dest_path};
@@ -580,14 +603,18 @@ mod tests {
     }
 
     #[test]
-    fn sas_code_is_symmetric() {
-        let a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-        let c1 = sas_code(a, b);
-        let c2 = sas_code(b, a);
-        assert_eq!(c1, c2);
-        assert_eq!(c1.len(), 7);
-        assert_eq!(&c1[3..4], " ");
+    fn sas_and_commitment_match_android() {
+        let (a, b, na, nb) = (
+            "a".repeat(64),
+            "b".repeat(64),
+            "1".repeat(64),
+            "2".repeat(64),
+        );
+        assert_eq!(sas_code(&a, &b, &na, &nb), "334 547");
+        assert_eq!(
+            pair_commitment(&a, &b, &na),
+            "2e386a4fd99039961e24df2dd4bf98bea01efcc121adc156b2294ce31088d074"
+        );
     }
 
     #[test]
@@ -742,6 +769,20 @@ mod tests {
             events
         });
 
+        let mut rx_a = node_a.subscribe();
+        let node_a_confirm = node_a.clone();
+        let confirm_task = tokio::spawn(async move {
+            while let Ok(ev) = rx_a.recv().await {
+                if let NodeEvent::IncomingRequest(req) = ev
+                    && matches!(req.kind, PendingKind::ConfirmPair)
+                {
+                    node_a_confirm.respond_request(req.id, true).await;
+                    return req.sas_code;
+                }
+            }
+            String::new()
+        });
+
         let target_b = format!("127.0.0.1:{}", node_b.local_addr().port());
         let (paired_b, sas_a) = node_a.pair_target(&target_b).await.expect("pair A -> B");
         let sas_b = accept_task.await.unwrap();
@@ -750,6 +791,7 @@ mod tests {
             .expect("pair progress events")
             .unwrap();
         assert_eq!(sas_a, sas_b);
+        assert_eq!(sas_a, confirm_task.await.unwrap());
         assert_eq!(paired_b.fingerprint, node_b.identity().fingerprint);
         assert!(pair_events.iter().any(|e| matches!(
             e,
@@ -760,6 +802,43 @@ mod tests {
             Some(p) if p.stage == PairStage::WaitingForApproval && p.sas_code.as_deref() == Some(sas_a.as_str())
         )));
         assert_eq!(pair_events.last(), Some(&None));
+
+        let mut cfg_a = node_a.config().await;
+        cfg_a.device_name = "renamed-a".to_string();
+        node_a.update_config(cfg_a).await.unwrap();
+        let hello = node_a.inner.our_hello().await;
+        crate::discovery::probe_endpoint(
+            "127.0.0.1",
+            node_b.local_addr().port(),
+            LinkKind::Lan,
+            node_a.inner.client_cfg.clone(),
+            &hello,
+        )
+        .await
+        .expect("hello A -> B");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !node_b
+                .list_peers()
+                .await
+                .iter()
+                .any(|p| p.name == "renamed-a")
+                || load_peers_from(&dir_b).unwrap().peers[0].name != "renamed-a"
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("peers lock deadlocked after rename");
+
+        let mut rx_fail = node_a.subscribe();
+        let missing = dir_a.join("does-not-exist");
+        let fp_b = node_b.identity().fingerprint.clone();
+        assert!(node_a.send_files(&fp_b, vec![missing]).await.is_err());
+        let mut last = None;
+        while let Ok(NodeEvent::TransferUpdated(p)) = rx_fail.try_recv() {
+            last = Some(p);
+        }
+        assert!(last.is_some_and(|p| p.finished && p.error.is_some()));
 
         // Prepare two files: small text + 400 KiB binary spanning multiple 256 KiB chunks
         let f1 = dir_a.join("hello.txt");
@@ -776,6 +855,20 @@ mod tests {
         assert_eq!(saved.len(), 2);
         assert_eq!(std::fs::read(&saved[0]).unwrap(), f1_bytes);
         assert_eq!(std::fs::read(&saved[1]).unwrap(), f2_bytes);
+
+        let many: Vec<_> = (0..1000)
+            .map(|i| {
+                let path = dir_a.join(format!("many-{i:04}.txt"));
+                std::fs::write(&path, i.to_string()).unwrap();
+                path
+            })
+            .collect();
+        let saved = node_a
+            .send_files(&node_b.identity().fingerprint, many)
+            .await
+            .expect("send 1000 files");
+        assert_eq!(saved.len(), 1000);
+        assert_eq!(std::fs::read(&saved[999]).unwrap(), b"999");
 
         // Send a note A -> B and verify ActivityAdded
         let mut rx_b_note = node_b.subscribe();
@@ -814,7 +907,6 @@ mod tests {
                 kind: ClipboardKind::Text,
                 size: payload.len() as u64,
                 sha256: sha256_hex(payload),
-                copied_at_ms: None,
             },
         )
         .await
@@ -853,5 +945,76 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
         let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    #[tokio::test]
+    async fn initiator_rejecting_the_code_does_not_trust_the_peer() {
+        let (dir_a, dir_b) = (temp_dir("reject-a"), temp_dir("reject-b"));
+        let lo = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let a = DroplineNode::start(dir_a.clone(), lo, false, false)
+            .await
+            .unwrap();
+        let b = DroplineNode::start(dir_b.clone(), lo, false, false)
+            .await
+            .unwrap();
+        let mut cfg = b.config().await;
+        cfg.notifications = false;
+        b.update_config(cfg).await.unwrap();
+        for (node, answer) in [(a.clone(), false), (b.clone(), true)] {
+            let mut rx = node.subscribe();
+            tokio::spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    if let NodeEvent::IncomingRequest(req) = ev {
+                        node.respond_request(req.id, answer).await;
+                    }
+                }
+            });
+        }
+        let target = format!("127.0.0.1:{}", b.local_addr().port());
+        assert!(a.pair_target(&target).await.is_err());
+        assert!(a.inner.peers.read().await.peers.is_empty());
+        a.shutdown();
+        b.shutdown();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    #[tokio::test]
+    async fn processes_sharing_a_config_dir_keep_each_others_peers() {
+        let dir = temp_dir("shared");
+        let lo = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let daemon = DroplineNode::start(dir.clone(), lo, false, false)
+            .await
+            .unwrap();
+        let cli = DroplineNode::start(dir.clone(), lo, false, false)
+            .await
+            .unwrap();
+        let peer = |c: &str| crate::config::TrustedPeer {
+            device_id: c.repeat(16),
+            name: c.to_string(),
+            os: OsKind::Linux,
+            fingerprint: c.repeat(64),
+            lan_ip: None,
+            tailscale_ip: None,
+            magic_dns: None,
+            port: 1,
+            paired_at_ms: 0,
+        };
+        cli.inner
+            .update_peers(|s| s.upsert(peer("a")))
+            .await
+            .unwrap();
+        daemon
+            .inner
+            .update_peers(|s| s.upsert(peer("b")))
+            .await
+            .unwrap();
+        assert_eq!(load_peers_from(&dir).unwrap().peers.len(), 2);
+        assert_eq!(daemon.list_peers().await.len(), 2);
+        cli.inner.reload_peers().await;
+        assert_eq!(cli.list_peers().await.len(), 2);
+        daemon.shutdown();
+        cli.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

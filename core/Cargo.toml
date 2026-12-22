@@ -31,3 +31,6 @@ tokio = { version = "1", features = [
 dirs = "7"
 arboard = "3"
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+x11rb = { version = "0.13", default-features = false }

@@ -8,6 +8,7 @@ use dropline_core::clipboard::{ClipboardPayload, read_clipboard};
 use dropline_core::config::default_config_dir;
 use dropline_core::identity::render_qr_terminal;
 use dropline_core::node::{DroplineNode, NodeEvent, PendingKind};
+use dropline_core::notify::send_notification;
 use dropline_core::{detect_local_ipv4, short_fingerprint};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -108,7 +109,10 @@ fn main() {
             }) {
                 Ok(pair) => pair,
                 Err(e) => {
-                    eprintln!("error: {e}");
+                    let hint = "If the Dropline daemon or another window is running, stop it first \
+                                (systemctl --user stop dropline).";
+                    eprintln!("error: {e}\n{hint}");
+                    send_notification("Dropline could not start", &format!("{e}. {hint}"));
                     std::process::exit(1);
                 }
             };
@@ -156,12 +160,14 @@ async fn run_daemon(config_dir: PathBuf) -> Result<(), String> {
                     Ok(NodeEvent::IncomingRequest(req)) => {
                         match req.kind {
                             PendingKind::Pair => {
-                                println!("Pair request from {} (SAS {}). Use GUI to approve.", req.peer_name, req.sas_code);
+                                println!("Declined pair request from {}. To pair, run `dropline pair <its address>` on this machine.", req.peer_name);
                             }
+                            PendingKind::ConfirmPair => {}
                             PendingKind::FileOffer { files, .. } => {
-                                println!("File offer from {} ({} files).", req.peer_name, files.len());
+                                println!("Declined file offer from {} ({} files): nobody can approve it here.", req.peer_name, files.len());
                             }
                         }
+                        node.respond_request(req.id, false).await;
                     }
                     Ok(NodeEvent::ActivityAdded(item)) => {
                         println!("[{}] {} — {}", item.kind.label(), item.peer_name, item.summary);
@@ -174,6 +180,34 @@ async fn run_daemon(config_dir: PathBuf) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+async fn confirm_pairing_on_terminal(
+    node: DroplineNode,
+    mut rx: tokio::sync::broadcast::Receiver<NodeEvent>,
+) {
+    while let Ok(ev) = rx.recv().await {
+        match ev {
+            NodeEvent::PairProgress(Some(p)) => {
+                if let Some(sas) = p.sas_code {
+                    println!("SAS {sas} - approve on the other device if it shows the same code.");
+                }
+            }
+            NodeEvent::IncomingRequest(req) if matches!(req.kind, PendingKind::ConfirmPair) => {
+                println!("Does {} show SAS {}? [y/N]", req.peer_name, req.sas_code);
+                let answer = tokio::task::spawn_blocking(|| {
+                    let mut line = String::new();
+                    let _ = std::io::stdin().read_line(&mut line);
+                    line
+                })
+                .await
+                .unwrap_or_default();
+                let yes = matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes");
+                node.respond_request(req.id, yes).await;
+            }
+            _ => {}
+        }
+    }
 }
 
 async fn run_cli(config_dir: PathBuf, cmd: &str, args: &[String]) -> Result<(), String> {
@@ -244,6 +278,7 @@ async fn run_cli(config_dir: PathBuf, cmd: &str, args: &[String]) -> Result<(), 
                 return Err("usage: dropline pair <uri|host[:port]>".to_string());
             };
             let node = DroplineNode::start(config_dir, ephemeral, false, false).await?;
+            tokio::spawn(confirm_pairing_on_terminal(node.clone(), node.subscribe()));
             let (peer, sas) = node.pair_target(target).await?;
             println!("Paired with {} (SAS {sas})", peer.name);
             node.shutdown();

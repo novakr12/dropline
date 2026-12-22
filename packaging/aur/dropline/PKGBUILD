@@ -1,5 +1,5 @@
 pkgname=dropline
-pkgver=0.1.3
+pkgver=0.1.4
 pkgrel=1
 pkgdesc='Local-first LAN and Tailscale file drop and clipboard sync'
 arch=('x86_64' 'aarch64')

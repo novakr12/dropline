@@ -159,12 +159,9 @@ pub fn save_config_to(dir: &Path, cfg: &Config) -> Result<(), String> {
     atomic_write(&path, &bytes).map_err(|e| e.to_string())
 }
 
-pub fn load_peers_from(dir: &Path) -> PeerStore {
-    let path = dir.join("peers.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return PeerStore::default();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+pub fn load_peers_from(dir: &Path) -> Option<PeerStore> {
+    let bytes = std::fs::read(dir.join("peers.json")).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 pub fn save_peers_to(dir: &Path, store: &PeerStore) -> Result<(), String> {

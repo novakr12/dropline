@@ -131,6 +131,7 @@ pub(crate) async fn run_discovery_loop(
 }
 
 async fn refresh_tailscale_and_trusted(state: &Arc<SharedState>) {
+    state.reload_peers().await;
     let port = state.advertised_port().await;
     let our_hello = state.our_hello().await;
 
@@ -257,7 +258,8 @@ async fn maybe_broadcast_clipboard(state: &Arc<SharedState>) {
         {
             continue;
         }
-        let _ = node.send_clipboard(&p.fingerprint, &payload).await;
+        let send = node.send_clipboard(&p.fingerprint, &payload);
+        let _ = tokio::time::timeout(Duration::from_secs(30), send).await;
     }
 }
 

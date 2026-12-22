@@ -4,7 +4,7 @@ Fast, local-first cross-device file drop, clipboard sync, and link/note pusher o
 
 ## Features
 
-- **Zero-cloud mutual-TLS 1.3** with pinned self-signed device certificates and 6-digit SAS pairing codes
+- **Zero-cloud mutual TLS** (1.3, or 1.2 with Android 9 and older) with pinned self-signed device certificates and 6-digit SAS pairing codes
 - **Dual-path discovery**: automatic mDNS (`_dropline._tcp.local.`) on LAN plus `tailscale status --json` peer probing with automatic LAN-first, Tailscale-fallback routing
 - **Chunked file streaming** with SHA-256 verification, path-traversal protection, and atomic `.part` commits
 - **Clipboard sync** for text and PNG images (`wl-paste`/`wl-copy` on Wayland, `arboard` fallback) with loop prevention
