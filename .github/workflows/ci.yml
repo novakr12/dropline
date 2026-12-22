@@ -17,7 +17,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - name: Install build dependencies
         run: |
           sudo grep -rlZ "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -0r sudo rm -f || true
@@ -46,7 +46,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - run: |
           sudo grep -rlZ "packages.microsoft.com" /etc/apt/sources.list.d/ 2>/dev/null | xargs -0r sudo rm -f || true
           sudo apt-get update && sudo apt-get install -y appstream desktop-file-utils
@@ -67,7 +67,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
