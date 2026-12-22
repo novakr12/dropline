@@ -9,7 +9,7 @@ pub mod tls;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::io;
+use std::io::{self, Write};
 use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -392,8 +392,15 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .and_then(|n| n.to_str())
         .unwrap_or("dropline");
     let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, bytes)?;
-    if let Err(err) = std::fs::rename(&tmp, path) {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options
+        .open(&tmp)
+        .and_then(|mut file| file.write_all(bytes))
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(err) = written {
         let _ = std::fs::remove_file(&tmp);
         return Err(err);
     }
@@ -480,5 +487,16 @@ mod tests {
             ("enp2s0", Ipv4Addr::new(169, 254, 1, 9)),
         ];
         assert_eq!(select_best_lan_ipv4(only_vpn), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_files_are_private_to_the_user() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("dropline-private-{}", std::process::id()));
+        atomic_write(&path, b"secret").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(mode & 0o077, 0);
     }
 }

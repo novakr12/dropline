@@ -56,12 +56,6 @@ pub fn load_or_create_identity(config_dir: &Path) -> Result<DeviceIdentity, Stri
     atomic_write(&cert_path, cert_pem.as_bytes()).map_err(|e| format!("write cert.pem: {e}"))?;
     atomic_write(&key_path, key_pem.as_bytes()).map_err(|e| format!("write key.pem: {e}"))?;
 
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
-    }
-
     Ok(DeviceIdentity::from_der(cert_der, key_der))
 }
 
