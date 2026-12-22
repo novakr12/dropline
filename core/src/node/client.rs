@@ -19,6 +19,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(65);
+const FAILURE_REASON_TIMEOUT: Duration = Duration::from_secs(2);
+
 struct PairProgressGuard<'a>(&'a SharedState);
 
 impl Drop for PairProgressGuard<'_> {
@@ -318,52 +321,65 @@ impl DroplineNode {
             _ => return Err("unexpected response to file offer".to_string()),
         }
 
-        let mut bytes_done = 0u64;
         let files_total = entries.len();
-        for (idx, (path, meta)) in entries.iter().enumerate() {
-            let progress_state = self.inner.clone();
-            let tid = transfer_id.clone();
-            let pname = peer_name.clone();
-            let fname = meta.rel_path.clone();
-            let mut last_emit = std::time::Instant::now();
-            let base = bytes_done;
-            let mut local_done = 0u64;
+        let (mut reader, mut writer) = tokio::io::split(tls);
+        let sending = async {
+            let mut bytes_done = 0u64;
+            for (idx, (path, meta)) in entries.iter().enumerate() {
+                let progress_state = self.inner.clone();
+                let tid = transfer_id.clone();
+                let pname = peer_name.clone();
+                let fname = meta.rel_path.clone();
+                let mut last_emit = std::time::Instant::now();
+                let base = bytes_done;
+                let mut local_done = 0u64;
 
-            send_file_stream(&mut tls, path, meta.size, |chunk| {
-                local_done += chunk;
-                if last_emit.elapsed() >= Duration::from_millis(80)
-                    || base + local_done == total_bytes
-                {
-                    progress_state.emit(NodeEvent::TransferUpdated(TransferProgress {
-                        transfer_id: tid.clone(),
-                        peer_name: pname.clone(),
-                        direction: TransferDirection::Send,
-                        current_file: fname.clone(),
-                        files_done: idx,
-                        files_total,
-                        bytes_done: base + local_done,
-                        bytes_total: total_bytes,
-                        finished: false,
-                        error: None,
-                    }));
-                    last_emit = std::time::Instant::now();
+                send_file_stream(&mut writer, path, meta.size, |chunk| {
+                    local_done += chunk;
+                    if last_emit.elapsed() >= Duration::from_millis(80)
+                        || base + local_done == total_bytes
+                    {
+                        progress_state.emit(NodeEvent::TransferUpdated(TransferProgress {
+                            transfer_id: tid.clone(),
+                            peer_name: pname.clone(),
+                            direction: TransferDirection::Send,
+                            current_file: fname.clone(),
+                            files_done: idx,
+                            files_total,
+                            bytes_done: base + local_done,
+                            bytes_total: total_bytes,
+                            finished: false,
+                            error: None,
+                        }));
+                        last_emit = std::time::Instant::now();
+                    }
+                })
+                .await?;
+                bytes_done += meta.size;
+            }
+            Ok::<(), String>(())
+        };
+        let reply = read_envelope_up_to(&mut reader, crate::MAX_TRUSTED_ENVELOPE_BYTES);
+        tokio::pin!(reply);
+        let complete = tokio::select! {
+            early = &mut reply => early?,
+            sent = sending => {
+                let patience = if sent.is_ok() { CONFIRM_TIMEOUT } else { FAILURE_REASON_TIMEOUT };
+                match (tokio::time::timeout(patience, reply).await, sent) {
+                    (Ok(Ok(envelope)), _) => envelope,
+                    (_, Err(err)) | (Ok(Err(err)), Ok(())) => return Err(err),
+                    (Err(_), Ok(())) => {
+                        return Err("timed out waiting for transfer confirmation".to_string());
+                    }
                 }
-            })
-            .await?;
-            bytes_done += meta.size;
-        }
-
+            }
+        };
         let Envelope::FileComplete {
             ok,
             saved_paths,
             reason,
             ..
-        } = tokio::time::timeout(
-            Duration::from_secs(65),
-            read_envelope_up_to(&mut tls, crate::MAX_TRUSTED_ENVELOPE_BYTES),
-        )
-        .await
-        .map_err(|_| "timed out waiting for transfer confirmation".to_string())??
+        } = complete
         else {
             return Err("missing file completion confirmation".to_string());
         };
@@ -379,7 +395,7 @@ impl DroplineNode {
                 current_file: String::new(),
                 files_done: files_total,
                 files_total,
-                bytes_done,
+                bytes_done: total_bytes,
                 bytes_total: total_bytes,
                 finished: true,
                 error: None,

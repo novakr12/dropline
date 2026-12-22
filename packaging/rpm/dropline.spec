@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.5
+Version:        0.1.6
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -76,6 +76,10 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Tue Dec 22 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.6-1
+- Fix files being overwritten or mixed up when several devices send at once
+- Show why a transfer failed, clean up unfinished files, back up damaged settings
+
 * Tue Dec 22 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.5-1
 - Use fewer resources in the background with less frequent device discovery and fewer worker threads
 

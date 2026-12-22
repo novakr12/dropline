@@ -1,0 +1,118 @@
+[
+  {
+    "type": "hello",
+    "version": 1,
+    "device_id": "0123456789abcdef",
+    "name": "Desktop",
+    "os": "linux",
+    "port": 42420,
+    "lan_ip": "192.168.1.42",
+    "tailscale_ip": "100.107.170.65",
+    "magic_dns": "desktop.ts.net"
+  },
+  {
+    "type": "pair_request",
+    "commitment": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "name": "Pixel – 9 📱",
+    "os": "android",
+    "port": 42420,
+    "lan_ip": null,
+    "tailscale_ip": null,
+    "magic_dns": null
+  },
+  {
+    "type": "pair_nonce",
+    "nonce": "1111111111111111111111111111111111111111111111111111111111111111"
+  },
+  {
+    "type": "pair_response",
+    "accepted": true,
+    "name": "Desktop",
+    "os": "windows",
+    "port": 42420,
+    "lan_ip": "192.168.1.42",
+    "tailscale_ip": "100.107.170.65",
+    "magic_dns": "desktop.ts.net",
+    "reason": null
+  },
+  {
+    "type": "pair_response",
+    "accepted": false,
+    "name": "Desktop",
+    "os": "macos",
+    "port": 42420,
+    "lan_ip": null,
+    "tailscale_ip": null,
+    "magic_dns": null,
+    "reason": "pairing declined"
+  },
+  {
+    "type": "file_offer",
+    "transfer_id": "19a-1",
+    "files": [
+      {
+        "rel_path": "docs/report.pdf",
+        "size": 5000000000,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      {
+        "rel_path": "empty.txt",
+        "size": 0,
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "total_bytes": 5000000000
+  },
+  {
+    "type": "file_accept",
+    "transfer_id": "19a-1",
+    "accepted": true,
+    "reason": null
+  },
+  {
+    "type": "file_complete",
+    "transfer_id": "19a-1",
+    "ok": true,
+    "saved_paths": [
+      "/home/me/Downloads/report.pdf"
+    ],
+    "reason": null
+  },
+  {
+    "type": "file_complete",
+    "transfer_id": "19a-1",
+    "ok": false,
+    "saved_paths": [],
+    "reason": "No space left on device"
+  },
+  {
+    "type": "clipboard_push",
+    "kind": "text",
+    "size": 5,
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+    "type": "open_url",
+    "url": "https://example.com/a?b=1"
+  },
+  {
+    "type": "note_push",
+    "text": "line 1\nline 2 \"quoted\" ž"
+  },
+  {
+    "type": "ack",
+    "ok": true,
+    "reason": null
+  },
+  {
+    "type": "ack",
+    "ok": false,
+    "reason": "untrusted peer"
+  },
+  {
+    "type": "ping"
+  },
+  {
+    "type": "pong"
+  }
+]

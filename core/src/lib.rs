@@ -27,6 +27,7 @@ pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
 pub enum OsKind {
     Linux,
     Windows,
+    #[serde(rename = "macos", alias = "mac_os")]
     MacOs,
     Android,
     #[default]
@@ -356,8 +357,9 @@ pub fn sanitize_rel_path(raw: &str) -> Option<PathBuf> {
 
 /// Choose a non-colliding destination path inside `base_dir` for `rel`.
 pub fn unique_dest_path(base_dir: &Path, rel: &Path) -> PathBuf {
+    let is_free = |path: &Path| path.symlink_metadata().is_err();
     let candidate = base_dir.join(rel);
-    if !candidate.exists() {
+    if is_free(&candidate) {
         return candidate;
     }
     let parent = candidate.parent().unwrap_or(base_dir);
@@ -372,7 +374,7 @@ pub fn unique_dest_path(base_dir: &Path, rel: &Path) -> PathBuf {
             _ => format!("{stem} ({n})"),
         };
         let next = parent.join(filename);
-        if !next.exists() {
+        if is_free(&next) {
             return next;
         }
     }

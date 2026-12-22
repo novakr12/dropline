@@ -1,0 +1,441 @@
+use super::*;
+use crate::config::TrustedPeer;
+use crate::protocol::{hash_file, recv_file_stream, send_file_stream, write_envelope};
+use crate::sha256_hex;
+use std::path::Path;
+use tokio::io::AsyncWriteExt;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+struct TestNode {
+    node: DroplineNode,
+    dir: PathBuf,
+}
+
+impl TestNode {
+    async fn start(label: &str) -> Self {
+        let dir = temp_dir(label);
+        let node = DroplineNode::start(
+            dir.clone(),
+            Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let test_node = Self { node, dir };
+        test_node.save_into(test_node.downloads()).await;
+        test_node
+    }
+
+    fn downloads(&self) -> PathBuf {
+        self.dir.join("downloads")
+    }
+
+    async fn save_into(&self, download_dir: PathBuf) {
+        let mut cfg = self.node.config().await;
+        cfg.download_dir = download_dir;
+        cfg.notifications = false;
+        cfg.auto_accept_paired = true;
+        self.node.update_config(cfg).await.unwrap();
+    }
+
+    async fn trust(&self, other: &TestNode) {
+        let peer = TrustedPeer {
+            device_id: other.fp()[..16].to_string(),
+            name: "peer".to_string(),
+            os: OsKind::Linux,
+            fingerprint: other.fp(),
+            lan_ip: Some("127.0.0.1".to_string()),
+            tailscale_ip: None,
+            magic_dns: None,
+            port: other.node.local_addr().port(),
+            paired_at_ms: 0,
+        };
+        self.node
+            .inner
+            .update_peers(|store| store.upsert(peer))
+            .await
+            .unwrap();
+    }
+
+    fn fp(&self) -> String {
+        self.node.identity().fingerprint.clone()
+    }
+
+    fn file(&self, folder: &str, name: &str, bytes: &[u8]) -> PathBuf {
+        let folder = self.dir.join(folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+}
+
+impl Drop for TestNode {
+    fn drop(&mut self) {
+        self.node.shutdown();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "dropline-transfer-{label}-{}-{}",
+        std::process::id(),
+        unix_now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+async fn paired(label: &str) -> (TestNode, TestNode) {
+    let sender = TestNode::start(&format!("{label}-sender")).await;
+    let receiver = TestNode::start(&format!("{label}-receiver")).await;
+    sender.trust(&receiver).await;
+    receiver.trust(&sender).await;
+    (sender, receiver)
+}
+
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i % 251) as u8).collect()
+}
+
+fn meta(name: &str, bytes: &[u8]) -> FileMeta {
+    FileMeta {
+        rel_path: name.to_string(),
+        size: bytes.len() as u64,
+        sha256: sha256_hex(bytes),
+    }
+}
+
+async fn transfer_error(events: &mut broadcast::Receiver<NodeEvent>) -> String {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if let NodeEvent::TransferUpdated(progress) = events.recv().await.unwrap()
+                && progress.finished
+            {
+                return progress.error.expect("transfer should have failed");
+            }
+        }
+    })
+    .await
+    .expect("receiver never reported the failure")
+}
+
+#[tokio::test]
+async fn empty_large_and_same_named_files_all_arrive_intact() {
+    let (sender, receiver) = paired("mixed").await;
+    let large = pattern(20 * 1024 * 1024 + 7);
+    let files = vec![
+        sender.file("one", "photo.jpg", b"first"),
+        sender.file("two", "photo.jpg", b"second"),
+        sender.file("one", "empty.txt", b""),
+        sender.file("one", "large.bin", &large),
+    ];
+
+    let saved = sender.node.send_files(&receiver.fp(), files).await.unwrap();
+
+    let contents: Vec<_> = saved.iter().map(|p| std::fs::read(p).unwrap()).collect();
+    assert_eq!(
+        contents,
+        [b"first".to_vec(), b"second".to_vec(), Vec::new(), large]
+    );
+    assert_eq!(
+        names_in(&receiver.downloads()),
+        ["empty.txt", "large.bin", "photo (2).jpg", "photo.jpg"]
+    );
+}
+
+#[tokio::test]
+async fn cut_connection_leaves_nothing_behind_and_is_reported() {
+    let (sender, receiver) = paired("cut").await;
+    let mut events = receiver.node.subscribe();
+    let bytes = pattern(1024 * 1024);
+    let (_, mut tls, _) = sender.node.connect_verified(&receiver.fp()).await.unwrap();
+    let offer = Envelope::FileOffer {
+        transfer_id: "cut".to_string(),
+        files: vec![meta("movie.mkv", &bytes)],
+        total_bytes: bytes.len() as u64,
+    };
+    write_envelope(&mut tls, &offer).await.unwrap();
+    let reply = read_envelope(&mut tls).await.unwrap();
+    assert!(matches!(reply, Envelope::FileAccept { accepted: true, .. }));
+    tls.write_all(&bytes[..bytes.len() / 2]).await.unwrap();
+    tls.flush().await.unwrap();
+    drop(tls);
+
+    assert!(!transfer_error(&mut events).await.is_empty());
+    assert_eq!(names_in(&receiver.downloads()), [""; 0]);
+}
+
+#[tokio::test]
+async fn sender_is_told_why_the_receiver_could_not_save() {
+    let (sender, receiver) = paired("unwritable").await;
+    let blocker = receiver.file("", "not-a-folder", b"");
+    receiver.save_into(blocker.join("downloads")).await;
+    let mut events = receiver.node.subscribe();
+    let file = sender.file("", "large.bin", &pattern(32 * 1024 * 1024));
+
+    let error = sender
+        .node
+        .send_files(&receiver.fp(), vec![file])
+        .await
+        .unwrap_err();
+
+    assert_eq!(error, transfer_error(&mut events).await);
+    assert!(error.contains("create download dir"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_devices_sending_the_same_names_never_overwrite_each_other() {
+    const FILES: usize = 150;
+    let (first, receiver) = paired("same-names").await;
+    let second = TestNode::start("same-names-second").await;
+    second.trust(&receiver).await;
+    receiver.trust(&second).await;
+    let files = |node: &TestNode, who: &str| -> Vec<PathBuf> {
+        (0..FILES)
+            .map(|i| node.file(&format!("{i}"), "note.txt", format!("{who} {i}").as_bytes()))
+            .collect()
+    };
+    let (from_first, from_second) = (files(&first, "first"), files(&second, "second"));
+    let fp = receiver.fp();
+
+    let (a, b) = tokio::join!(
+        first.node.send_files(&fp, from_first),
+        second.node.send_files(&fp, from_second),
+    );
+    assert_eq!((a.unwrap().len(), b.unwrap().len()), (FILES, FILES));
+
+    let mut received: Vec<_> = names_in(&receiver.downloads())
+        .iter()
+        .map(|name| std::fs::read_to_string(receiver.downloads().join(name)).unwrap())
+        .collect();
+    received.sort();
+    received.dedup();
+    assert_eq!(received.len(), FILES * 2);
+}
+
+#[tokio::test]
+async fn transfers_with_the_same_id_do_not_share_a_temporary_file() {
+    let (sender, receiver) = paired("same-id").await;
+    let contents = [pattern(600_000), vec![7u8; 600_000]];
+    let mut streams = Vec::new();
+    for bytes in &contents {
+        let (_, mut tls, _) = sender.node.connect_verified(&receiver.fp()).await.unwrap();
+        let offer = Envelope::FileOffer {
+            transfer_id: "same".to_string(),
+            files: vec![meta("clip.mp4", bytes)],
+            total_bytes: bytes.len() as u64,
+        };
+        write_envelope(&mut tls, &offer).await.unwrap();
+        let reply = read_envelope(&mut tls).await.unwrap();
+        assert!(matches!(reply, Envelope::FileAccept { accepted: true, .. }));
+        tls.write_all(&bytes[..300_000]).await.unwrap();
+        tls.flush().await.unwrap();
+        streams.push(tls);
+    }
+    for (tls, bytes) in streams.iter_mut().zip(&contents) {
+        tls.write_all(&bytes[300_000..]).await.unwrap();
+        tls.flush().await.unwrap();
+        let done = read_envelope(tls).await.unwrap();
+        let Envelope::FileComplete {
+            ok: true,
+            saved_paths,
+            ..
+        } = done
+        else {
+            panic!("transfer failed: {done:?}");
+        };
+        assert!(
+            std::fs::read(&saved_paths[0]).unwrap() == *bytes,
+            "file contents were mixed up"
+        );
+    }
+}
+
+#[tokio::test]
+async fn leftovers_from_a_crash_are_removed_but_active_files_are_kept() {
+    let (sender, receiver) = paired("leftovers").await;
+    let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(2 * 60 * 60);
+    for name in [".dropline-1-1-0.part", "movie.part"] {
+        let path = receiver.file("downloads", name, b"old");
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(two_hours_ago).unwrap();
+    }
+    receiver.file("downloads", ".dropline-2-1-0.part", b"active");
+    let note = sender.file("out", "note.txt", b"hi");
+
+    sender
+        .node
+        .send_files(&receiver.fp(), vec![note])
+        .await
+        .unwrap();
+
+    let expected = [".dropline-2-1-0.part", "movie.part", "note.txt"];
+    assert_eq!(names_in(&receiver.downloads()), expected);
+}
+
+#[tokio::test]
+async fn unpaired_device_cannot_send_without_approval() {
+    let (stranger, receiver) = (
+        TestNode::start("stranger").await,
+        TestNode::start("stranger-target").await,
+    );
+    stranger.trust(&receiver).await;
+    let mut events = receiver.node.subscribe();
+    let node = receiver.node.clone();
+    let decline = tokio::spawn(async move {
+        loop {
+            if let NodeEvent::IncomingRequest(request) = events.recv().await.unwrap() {
+                assert!(matches!(request.kind, PendingKind::FileOffer { .. }));
+                node.respond_request(request.id, false).await;
+                return;
+            }
+        }
+    });
+    let file = stranger.file("", "unwanted.exe", b"unwanted");
+
+    let error = stranger
+        .node
+        .send_files(&receiver.fp(), vec![file])
+        .await
+        .unwrap_err();
+
+    tokio::time::timeout(WAIT, decline).await.unwrap().unwrap();
+    assert_eq!(error, "declined");
+    assert_eq!(names_in(&receiver.downloads()), [""; 0]);
+}
+
+#[tokio::test]
+async fn damaged_and_unsafe_files_are_not_saved() {
+    let dir = temp_dir("damaged");
+    let expected = meta("report.pdf", b"original");
+    let outside = meta("../escape.txt", b"original");
+    for (wanted, bytes) in [(&expected, &b"0riginal"[..]), (&outside, &b"original"[..])] {
+        let mut wire = bytes;
+        let saved = recv_file_stream(&mut wire, &dir, "t", 0, wanted, |_| {}).await;
+        assert!(saved.is_err());
+    }
+    assert_eq!(names_in(&dir), [""; 0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn full_disk_is_reported_and_leaves_nothing_behind() {
+    let dir = temp_dir("full-disk");
+    std::os::unix::fs::symlink("/dev/full", dir.join(".dropline-full-0.part")).unwrap();
+    let bytes = pattern(1024 * 1024);
+    let mut wire = bytes.as_slice();
+
+    let error = recv_file_stream(&mut wire, &dir, "full", 0, &meta("a.bin", &bytes), |_| {})
+        .await
+        .unwrap_err();
+
+    assert!(error.contains("No space left on device"), "{error}");
+    assert_eq!(names_in(&dir), [""; 0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn file_that_grows_while_sending_stays_within_its_announced_size() {
+    let dir = temp_dir("growing");
+    let path = dir.join("app.log");
+    std::fs::write(&path, b"line 1\n").unwrap();
+    let (size, _) = hash_file(&path).await.unwrap();
+    std::fs::write(&path, b"line 1\nline 2\n").unwrap();
+    let mut wire = Vec::new();
+
+    send_file_stream(&mut wire, &path, size, |_| {})
+        .await
+        .unwrap();
+
+    assert_eq!(wire, b"line 1\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn unpairing_a_device_cuts_off_its_access() {
+    let (sender, receiver) = paired("unpair").await;
+    receiver.node.unpair(&sender.fp()).await.unwrap();
+
+    let note = sender.node.send_note(&receiver.fp(), "still there?").await;
+
+    assert!(note.is_err());
+    assert!(load_peers_from(&receiver.dir).unwrap().peers.is_empty());
+}
+
+#[tokio::test]
+async fn stranger_at_a_paired_address_receives_nothing() {
+    let (sender, receiver) = paired("stranger").await;
+    let stranger = TestNode::start("stranger-other").await;
+    stranger.trust(&sender).await;
+    let port = stranger.node.local_addr().port();
+    sender
+        .node
+        .inner
+        .update_peers(|store| store.peers[0].port = port)
+        .await
+        .unwrap();
+    let file = sender.file("out", "secret.txt", b"secret");
+
+    let result = sender.node.send_files(&receiver.fp(), vec![file]).await;
+
+    assert!(result.is_err());
+    assert!(names_in(&stranger.downloads()).is_empty());
+}
+
+#[tokio::test]
+async fn damaged_settings_and_peers_are_backed_up_before_being_replaced() {
+    let (sender, receiver) = paired("damaged").await;
+    for name in ["peers.json", "config.json"] {
+        std::fs::write(sender.dir.join(name), "{ damaged").unwrap();
+    }
+    let restarted = DroplineNode::start(
+        sender.dir.clone(),
+        Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    restarted.update_config(Config::default()).await.unwrap();
+    restarted.shutdown();
+    sender.trust(&receiver).await;
+
+    let backups: Vec<_> = names_in(&sender.dir)
+        .into_iter()
+        .filter(|name| name.contains(".corrupt."))
+        .collect();
+    assert_eq!(backups.len(), 2, "{backups:?}");
+    for name in backups {
+        let kept = std::fs::read_to_string(sender.dir.join(name)).unwrap();
+        assert_eq!(kept, "{ damaged");
+    }
+}
+
+#[test]
+fn macs_paired_with_an_older_version_stay_paired() {
+    let dir = temp_dir("old-mac");
+    let old = r#"{"peers":[{"device_id":"a","name":"Mac","os":"mac_os","fingerprint":"ab",
+        "lan_ip":null,"tailscale_ip":null,"magic_dns":null,"port":1,"paired_at_ms":0}]}"#;
+    std::fs::write(dir.join("peers.json"), old).unwrap();
+
+    let peers = load_peers_from(&dir).unwrap().peers;
+
+    assert_eq!(peers[0].os, OsKind::MacOs);
+    std::fs::remove_dir_all(dir).unwrap();
+}

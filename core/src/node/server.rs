@@ -19,6 +19,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
+const DISCARD_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(crate) async fn run_accept_loop(
     state: Arc<SharedState>,
     listener: TcpListener,
@@ -67,6 +69,11 @@ async fn send_ack(
     reason: Option<String>,
 ) -> Result<(), String> {
     write_envelope(tls, &Envelope::Ack { ok, reason }).await
+}
+
+async fn discard_incoming(tls: &mut tokio_rustls::server::TlsStream<TcpStream>) {
+    let mut sink = tokio::io::sink();
+    let _ = tokio::time::timeout(DISCARD_TIMEOUT, tokio::io::copy(tls, &mut sink)).await;
 }
 
 async fn pair_response(state: &SharedState, accepted: bool, reason: Option<&str>) -> Envelope {
@@ -292,6 +299,8 @@ async fn handle_connection(
                 return Ok(());
             }
 
+            crate::protocol::remove_abandoned_parts(&cfg.download_dir).await;
+            let part_id = format!("{}-{}", std::process::id(), state.next_uid());
             let mut saved = Vec::with_capacity(files.len());
             let mut bytes_done = 0u64;
             let files_total = files.len();
@@ -304,33 +313,26 @@ async fn handle_connection(
                 let mut local_done = 0u64;
                 let mut last_emit = std::time::Instant::now();
 
-                match recv_file_stream(
-                    &mut tls,
-                    &cfg.download_dir,
-                    &transfer_id,
-                    idx,
-                    meta,
-                    |chunk| {
-                        local_done += chunk;
-                        if last_emit.elapsed() >= Duration::from_millis(80)
-                            || base + local_done == total_bytes
-                        {
-                            progress_state.emit(NodeEvent::TransferUpdated(TransferProgress {
-                                transfer_id: tid.clone(),
-                                peer_name: pname.clone(),
-                                direction: TransferDirection::Receive,
-                                current_file: fname.clone(),
-                                files_done: idx,
-                                files_total,
-                                bytes_done: base + local_done,
-                                bytes_total: total_bytes,
-                                finished: false,
-                                error: None,
-                            }));
-                            last_emit = std::time::Instant::now();
-                        }
-                    },
-                )
+                match recv_file_stream(&mut tls, &cfg.download_dir, &part_id, idx, meta, |chunk| {
+                    local_done += chunk;
+                    if last_emit.elapsed() >= Duration::from_millis(80)
+                        || base + local_done == total_bytes
+                    {
+                        progress_state.emit(NodeEvent::TransferUpdated(TransferProgress {
+                            transfer_id: tid.clone(),
+                            peer_name: pname.clone(),
+                            direction: TransferDirection::Receive,
+                            current_file: fname.clone(),
+                            files_done: idx,
+                            files_total,
+                            bytes_done: base + local_done,
+                            bytes_total: total_bytes,
+                            finished: false,
+                            error: None,
+                        }));
+                        last_emit = std::time::Instant::now();
+                    }
+                })
                 .await
                 {
                     Ok(path) => {
@@ -338,18 +340,8 @@ async fn handle_connection(
                         saved.push(path);
                     }
                     Err(err) => {
-                        let _ = write_envelope(
-                            &mut tls,
-                            &Envelope::FileComplete {
-                                transfer_id: transfer_id.clone(),
-                                ok: false,
-                                saved_paths: Vec::new(),
-                                reason: Some(err.clone()),
-                            },
-                        )
-                        .await;
                         state.emit(NodeEvent::TransferUpdated(TransferProgress {
-                            transfer_id,
+                            transfer_id: transfer_id.clone(),
                             peer_name,
                             direction: TransferDirection::Receive,
                             current_file: meta.rel_path.clone(),
@@ -358,8 +350,16 @@ async fn handle_connection(
                             bytes_done,
                             bytes_total: total_bytes,
                             finished: true,
-                            error: Some(err),
+                            error: Some(err.clone()),
                         }));
+                        let failed = Envelope::FileComplete {
+                            transfer_id,
+                            ok: false,
+                            saved_paths: Vec::new(),
+                            reason: Some(err),
+                        };
+                        write_envelope(&mut tls, &failed).await?;
+                        discard_incoming(&mut tls).await;
                         return Ok(());
                     }
                 }

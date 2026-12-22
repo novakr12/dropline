@@ -9,6 +9,7 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const ABANDONED_AFTER: Duration = Duration::from_secs(60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -179,7 +180,8 @@ where
 {
     let mut file = tokio::fs::File::open(path)
         .await
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
+        .map_err(|e| format!("open {}: {e}", path.display()))?
+        .take(expected_size);
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut sent = 0u64;
     loop {
@@ -210,10 +212,30 @@ where
     Ok(())
 }
 
+pub async fn remove_abandoned_parts(download_dir: &Path) {
+    let Ok(mut entries) = tokio::fs::read_dir(download_dir).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(".dropline-") || !name.ends_with(".part") {
+            continue;
+        }
+        let Ok(info) = entry.metadata().await else {
+            continue;
+        };
+        let age = info.modified().ok().and_then(|time| time.elapsed().ok());
+        if info.is_file() && age.is_some_and(|age| age > ABANDONED_AFTER) {
+            let _ = tokio::fs::remove_file(entry.path()).await;
+        }
+    }
+}
+
 pub async fn recv_file_stream<R, F>(
     reader: &mut R,
     download_dir: &Path,
-    transfer_id: &str,
+    part_id: &str,
     index: usize,
     meta: &FileMeta,
     mut on_chunk: F,
@@ -229,12 +251,7 @@ where
         .await
         .map_err(|e| format!("create download dir: {e}"))?;
 
-    let safe_tid: String = transfer_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-        .take(32)
-        .collect();
-    let part_path = download_dir.join(format!(".dropline-{safe_tid}-{index}.part"));
+    let part_path = download_dir.join(format!(".dropline-{part_id}-{index}.part"));
 
     let mut file = tokio::fs::File::create(&part_path)
         .await
@@ -284,18 +301,42 @@ where
         ));
     }
 
-    let final_path = unique_dest_path(download_dir, &rel);
-    if let Some(parent) = final_path.parent() {
+    let saved = move_into_place(&part_path, download_dir, &rel).await;
+    if saved.is_err() {
+        let _ = tokio::fs::remove_file(&part_path).await;
+    }
+    saved
+}
+
+async fn move_into_place(
+    part_path: &Path,
+    download_dir: &Path,
+    rel: &Path,
+) -> Result<PathBuf, String> {
+    if let Some(parent) = download_dir.join(rel).parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .map_err(|e| format!("create parent dir: {e}"))?;
     }
-    if let Err(err) = tokio::fs::rename(&part_path, &final_path).await {
-        let _ = tokio::fs::remove_file(&part_path).await;
+    let final_path = reserve_dest_path(download_dir, rel)
+        .await
+        .map_err(|e| format!("reserve file name for {}: {e}", rel.display()))?;
+    if let Err(err) = tokio::fs::rename(part_path, &final_path).await {
+        let _ = tokio::fs::remove_file(&final_path).await;
         return Err(format!("finalize file {}: {err}", final_path.display()));
     }
-
     Ok(final_path)
+}
+
+async fn reserve_dest_path(download_dir: &Path, rel: &Path) -> std::io::Result<PathBuf> {
+    loop {
+        let path = unique_dest_path(download_dir, rel);
+        match tokio::fs::File::create_new(&path).await {
+            Ok(_) => return Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -316,6 +357,16 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn messages_match_the_samples_shared_with_android() {
+        let samples: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("protocol-samples.json")).unwrap();
+        for sample in samples {
+            let envelope: Envelope = serde_json::from_value(sample.clone()).unwrap();
+            assert_eq!(serde_json::to_value(envelope).unwrap(), sample);
+        }
     }
 
     #[test]

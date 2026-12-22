@@ -1,6 +1,8 @@
 mod background;
 mod client;
 mod server;
+#[cfg(test)]
+mod transfer_tests;
 
 use crate::clipboard::ClipboardGuard;
 use crate::config::{
@@ -343,6 +345,11 @@ impl DroplineNode {
         let local_addr = listener
             .local_addr()
             .map_err(|e| format!("local_addr: {e}"))?;
+
+        let download_dir = config.download_dir.clone();
+        tokio::spawn(async move {
+            crate::protocol::remove_abandoned_parts(&download_dir).await;
+        });
 
         let (events, _) = broadcast::channel(128);
         let (refresh_tx, refresh_rx) = watch::channel(0u64);

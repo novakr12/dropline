@@ -1,4 +1,6 @@
-use crate::{DEFAULT_PORT, LinkKind, OsKind, PeerEndpoint, atomic_write, default_hostname};
+use crate::{
+    DEFAULT_PORT, LinkKind, OsKind, PeerEndpoint, atomic_write, default_hostname, unix_now_ms,
+};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -146,11 +148,17 @@ pub fn default_config_dir() -> PathBuf {
 }
 
 pub fn load_config_from(dir: &Path) -> Config {
-    let path = dir.join("config.json");
-    let Ok(bytes) = std::fs::read(&path) else {
-        return Config::default();
-    };
-    serde_json::from_slice(&bytes).unwrap_or_default()
+    load_or_back_up(&dir.join("config.json")).unwrap_or_default()
+}
+
+fn load_or_back_up<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let bytes = std::fs::read(path).ok()?;
+    let parsed = serde_json::from_slice(&bytes);
+    if parsed.is_err() {
+        let backup = format!("{}.corrupt.{}", path.display(), unix_now_ms());
+        let _ = std::fs::rename(path, backup);
+    }
+    parsed.ok()
 }
 
 pub fn save_config_to(dir: &Path, cfg: &Config) -> Result<(), String> {
@@ -160,8 +168,7 @@ pub fn save_config_to(dir: &Path, cfg: &Config) -> Result<(), String> {
 }
 
 pub fn load_peers_from(dir: &Path) -> Option<PeerStore> {
-    let bytes = std::fs::read(dir.join("peers.json")).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    load_or_back_up(&dir.join("peers.json"))
 }
 
 pub fn save_peers_to(dir: &Path, store: &PeerStore) -> Result<(), String> {
