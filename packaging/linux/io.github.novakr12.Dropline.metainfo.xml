@@ -26,6 +26,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.9" date="2026-12-23">
+      <description>
+        <p>Fix a second and third file picker opening after you close the first one.</p>
+      </description>
+    </release>
     <release version="0.1.8" date="2026-12-22">
       <description>
         <p>Back up camera photos and videos from Dropline for Android, with a setting for the folder they are saved in.</p>

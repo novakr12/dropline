@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.8
+Version:        0.1.9
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -76,6 +76,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.9-1
+- Open only one file picker, and stop opening another after it is closed
+
 * Tue Dec 22 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.8-1
 - Receive photo backups from Dropline for Android
 - Add a setting for the photo backup folder

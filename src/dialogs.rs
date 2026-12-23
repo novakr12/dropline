@@ -3,7 +3,7 @@ use std::path::PathBuf;
 pub async fn pick_files_dialog() -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(paths) = portal_pick_files().await {
+        if let Some(paths) = portal_pick_files().await {
             return paths;
         }
         tokio::task::spawn_blocking(fallback_pick_files_linux)
@@ -59,8 +59,8 @@ pub async fn pick_files_dialog() -> Vec<PathBuf> {
 pub async fn pick_folder_dialog(initial: PathBuf) -> Option<PathBuf> {
     #[cfg(target_os = "linux")]
     {
-        if let Ok(folder) = portal_pick_folder(initial.clone()).await {
-            return folder;
+        if let Some(folder) = portal_pick_folder(initial.clone()).await {
+            return folder.into_iter().next();
         }
         tokio::task::spawn_blocking(move || fallback_pick_folder_linux(&initial))
             .await
@@ -145,98 +145,99 @@ pub(crate) fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-async fn portal_pick_files() -> Result<Vec<PathBuf>, ashpd::Error> {
-    use ashpd::desktop::file_chooser::OpenFileRequest;
-    let resp = OpenFileRequest::default()
-        .title("Send Files")
-        .multiple(true)
-        .send()
-        .await?
-        .response()?;
-    Ok(resp
-        .uris()
-        .iter()
-        .filter_map(|u| file_uri_to_path(u.as_str()))
-        .collect())
+async fn portal_pick(
+    request: ashpd::desktop::file_chooser::OpenFileRequest,
+) -> Option<Vec<PathBuf>> {
+    match request.send().await.and_then(|request| request.response()) {
+        Ok(picked) => Some(
+            picked
+                .uris()
+                .iter()
+                .filter_map(|uri| file_uri_to_path(uri.as_str()))
+                .collect(),
+        ),
+        Err(ashpd::Error::Response(_)) => Some(Vec::new()),
+        Err(_) => None,
+    }
 }
 
 #[cfg(target_os = "linux")]
-async fn portal_pick_folder(initial: PathBuf) -> Result<Option<PathBuf>, ashpd::Error> {
+async fn portal_pick_files() -> Option<Vec<PathBuf>> {
     use ashpd::desktop::file_chooser::OpenFileRequest;
-    let mut req = OpenFileRequest::default()
+    portal_pick(
+        OpenFileRequest::default()
+            .title("Send Files")
+            .multiple(true),
+    )
+    .await
+}
+
+#[cfg(target_os = "linux")]
+async fn portal_pick_folder(initial: PathBuf) -> Option<Vec<PathBuf>> {
+    use ashpd::desktop::file_chooser::OpenFileRequest;
+    let mut request = OpenFileRequest::default()
         .title("Choose Download Folder")
         .directory(true);
     if initial.exists() {
-        req = req.current_folder(&initial)?;
+        request = request.current_folder(&initial).ok()?;
     }
-    let resp = req.send().await?.response()?;
-    Ok(resp
-        .uris()
-        .iter()
-        .find_map(|u| file_uri_to_path(u.as_str())))
+    portal_pick(request).await
+}
+
+#[cfg(target_os = "linux")]
+fn command_pick(program: &str, args: &[&str]) -> Option<Vec<PathBuf>> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    match out.status.code() {
+        Some(0) => Some(
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(PathBuf::from)
+                .collect(),
+        ),
+        Some(1) => Some(Vec::new()),
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn fallback_pick_files_linux() -> Vec<PathBuf> {
-    if let Ok(out) = std::process::Command::new("kdialog")
-        .args(["--getopenfilename", "--multiple", "--separate-output"])
-        .output()
-        && out.status.success()
-    {
-        return String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| PathBuf::from(l.trim()))
-            .collect();
-    }
-    if let Ok(out) = std::process::Command::new("zenity")
-        .args(["--file-selection", "--multiple", "--separator=\n"])
-        .output()
-        && out.status.success()
-    {
-        return String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| PathBuf::from(l.trim()))
-            .collect();
-    }
-    Vec::new()
+    command_pick(
+        "kdialog",
+        &["--getopenfilename", "--multiple", "--separate-output"],
+    )
+    .or_else(|| {
+        command_pick(
+            "zenity",
+            &["--file-selection", "--multiple", "--separator=\n"],
+        )
+    })
+    .unwrap_or_default()
 }
 
 #[cfg(target_os = "linux")]
 fn fallback_pick_folder_linux(initial: &std::path::Path) -> Option<PathBuf> {
-    let start = if initial.exists() {
-        initial.to_string_lossy().into_owned()
-    } else {
-        String::new()
+    let mut kdialog = vec!["--getexistingdirectory".to_string()];
+    let mut zenity = vec!["--file-selection".to_string(), "--directory".to_string()];
+    if initial.exists() {
+        let start = initial.to_string_lossy();
+        kdialog.push(start.to_string());
+        zenity.push(format!("--filename={start}/"));
+    }
+    let pick = |program, args: &[String]| {
+        command_pick(
+            program,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
     };
-    let mut kd = std::process::Command::new("kdialog");
-    kd.arg("--getexistingdirectory");
-    if !start.is_empty() {
-        kd.arg(&start);
-    }
-    if let Ok(out) = kd.output()
-        && out.status.success()
-    {
-        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
-        }
-    }
-    let mut zn = std::process::Command::new("zenity");
-    zn.args(["--file-selection", "--directory"]);
-    if !start.is_empty() {
-        zn.arg(format!("--filename={start}/"));
-    }
-    if let Ok(out) = zn.output()
-        && out.status.success()
-    {
-        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !p.is_empty() {
-            return Some(PathBuf::from(p));
-        }
-    }
-    None
+    pick("kdialog", &kdialog)
+        .or_else(|| pick("zenity", &zenity))?
+        .into_iter()
+        .next()
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -255,5 +256,17 @@ mod tests {
         );
         assert_eq!(file_uri_to_path("https://example.com/a"), None);
         assert_eq!(file_uri_to_path("file://relative"), None);
+    }
+
+    #[test]
+    fn closing_a_picker_counts_as_an_answer() {
+        let pick = |script| command_pick("sh", &["-c", script]);
+        assert_eq!(pick("exit 1"), Some(Vec::new()));
+        assert_eq!(pick("exit 255"), None);
+        assert_eq!(command_pick("dropline-no-such-picker", &[]), None);
+        assert_eq!(
+            pick("printf '/a b\\n/c\\n'"),
+            Some(vec![PathBuf::from("/a b"), PathBuf::from("/c")])
+        );
     }
 }
