@@ -270,6 +270,8 @@ impl DroplineNode {
         self.inner
             .emit(NodeEvent::TransferUpdated(progress.clone()));
 
+        drop(self.connect_verified(peer_fp).await?);
+
         let mut entries = Vec::with_capacity(paths.len());
         let mut total_bytes = 0u64;
         for path in &paths {

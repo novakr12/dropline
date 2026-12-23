@@ -528,7 +528,7 @@ impl Connection {
             return Ok(());
         }
         let mut buf = vec![0u8; size as usize];
-        tokio::time::timeout(Duration::from_secs(15), self.tls.read_exact(&mut buf))
+        tokio::time::timeout(super::CLIPBOARD_TIMEOUT, self.tls.read_exact(&mut buf))
             .await
             .map_err(|_| "clipboard read timed out".to_string())?
             .map_err(|e| format!("read clipboard bytes: {e}"))?;

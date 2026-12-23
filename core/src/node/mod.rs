@@ -27,6 +27,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, oneshot, watch};
 use tokio_rustls::client::TlsStream;
 
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_INBOUND_CONNECTIONS: usize = 32;
 
 #[derive(Debug, Clone)]

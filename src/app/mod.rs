@@ -1,3 +1,4 @@
+mod handlers;
 mod view;
 
 use crate::dialogs::{pick_files_dialog, pick_folder_dialog};
@@ -283,25 +284,7 @@ impl DroplineApp {
                 peers,
                 uri,
                 ts,
-            } => {
-                self.port_input = cfg.port.to_string();
-                self.download_dir_input = cfg.download_dir.to_string_lossy().into_owned();
-                self.photo_dir_input = photo_dir_text(&cfg);
-                self.cfg = cfg;
-                self.refresh_theme_cache();
-                self.peers = peers;
-                self.tailscale_self = ts;
-                self.set_pairing_uri(uri);
-                if self.selected_fp.is_none() {
-                    self.selected_fp = self
-                        .peers
-                        .iter()
-                        .find(|p| p.paired && p.online)
-                        .or_else(|| self.peers.first())
-                        .map(|p| p.fingerprint.clone());
-                }
-                Task::none()
-            }
+            } => self.on_init_loaded(cfg, peers, uri, ts),
             Message::PairingUriUpdated(uri) => {
                 self.set_pairing_uri(uri);
                 Task::none()
@@ -328,128 +311,10 @@ impl DroplineApp {
                 }
                 Task::none()
             }
-            Message::Node(ev) => match ev {
-                NodeEvent::ShowWindow => Task::none(),
-                NodeEvent::PeersUpdated(list) => {
-                    self.peers = list;
-                    if self
-                        .selected_fp
-                        .as_deref()
-                        .is_none_or(|fp| !self.peers.iter().any(|p| p.fingerprint == fp))
-                    {
-                        self.selected_fp = self
-                            .peers
-                            .iter()
-                            .find(|p| p.paired && p.online)
-                            .or_else(|| self.peers.first())
-                            .map(|p| p.fingerprint.clone());
-                    }
-                    Task::none()
-                }
-                NodeEvent::IncomingRequest(req) => {
-                    let show = if self.window_id.is_none() {
-                        if self.cfg.notifications {
-                            let wants = match req.kind {
-                                PendingKind::Pair | PendingKind::ConfirmPair => "wants to pair",
-                                PendingKind::FileOffer { .. } => "wants to send you files",
-                            };
-                            send_notification("Dropline", &format!("{} {wants}", req.peer_name));
-                        }
-                        self.show_window()
-                    } else {
-                        Task::none()
-                    };
-                    self.pending.push(req);
-                    show
-                }
-                NodeEvent::RequestResolved(id) => {
-                    self.pending.retain(|r| r.id != id);
-                    Task::none()
-                }
-                NodeEvent::PairProgress(progress) => {
-                    self.active_pair = progress;
-                    Task::none()
-                }
-                NodeEvent::TransferUpdated(prog) => {
-                    self.active_transfer = Some(prog);
-                    Task::none()
-                }
-                NodeEvent::ActivityAdded(item) => {
-                    self.activity.insert(0, item);
-                    self.activity.truncate(120);
-                    Task::none()
-                }
-                NodeEvent::TailscaleUpdated(ts) => {
-                    self.tailscale_self = ts;
-                    self.refresh_uri_task()
-                }
-                NodeEvent::StatusNotice(text) => {
-                    self.set_toast(text, false);
-                    Task::none()
-                }
-            },
-            Message::SelectTab(tab) | Message::ShortcutTab(tab) => {
-                if self.tab == tab {
-                    return Task::none();
-                }
-                self.tab = tab;
-                self.tab_target = tab.index() as f32;
-                self.last_frame = Some(Instant::now());
-                if tab == Tab::Pair && self.pairing_uri.is_empty() {
-                    return self.refresh_uri_task();
-                }
-                Task::none()
-            }
-            Message::Frame(now) => {
-                let dt = self
-                    .last_frame
-                    .map(|prev| (now - prev).as_secs_f32().clamp(0.0, 0.05))
-                    .unwrap_or(1.0 / 60.0);
-                self.last_frame = Some(now);
-                let alpha = 1.0 - (-dt * 32.0).exp();
-                self.tab_pos += (self.tab_target - self.tab_pos) * alpha;
-                if (self.tab_pos - self.tab_target).abs() * TAB_WIDTH <= 0.5 {
-                    self.tab_pos = self.tab_target;
-                    self.last_frame = None;
-                }
-                Task::none()
-            }
-            Message::WindowEvent(ev) => match ev {
-                Event::Window(window::Event::FileHovered(_)) => {
-                    self.drag_active = true;
-                    Task::none()
-                }
-                Event::Window(window::Event::FilesHoveredLeft) => {
-                    self.drag_active = false;
-                    Task::none()
-                }
-                Event::Window(window::Event::FileDropped(path)) => {
-                    self.drag_active = false;
-                    let generation = self.drop_batch.push(path);
-                    Task::perform(
-                        async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
-                            generation
-                        },
-                        Message::FlushDroppedFiles,
-                    )
-                }
-                Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
-                    if key == Key::Named(keyboard::key::Named::Escape) {
-                        self.toast = None;
-                        return Task::none();
-                    }
-                    if modifiers.contains(Modifiers::CTRL)
-                        && matches!(&key, Key::Character(c) if c.eq_ignore_ascii_case("r"))
-                    {
-                        self.node.refresh_discovery();
-                        self.set_toast("Refreshing LAN & Tailscale peers…", false);
-                        return self.refresh_uri_task();
-                    }
-                    Task::none()
-                }
-                _ => Task::none(),
-            },
+            Message::Node(ev) => self.on_node_event(ev),
+            Message::SelectTab(tab) | Message::ShortcutTab(tab) => self.on_tab_selected(tab),
+            Message::Frame(now) => self.on_frame(now),
+            Message::WindowEvent(ev) => self.on_window_event(ev),
             Message::Refresh => {
                 self.node.refresh_discovery();
                 self.lan_ip = detect_local_ipv4();
@@ -497,200 +362,33 @@ impl DroplineApp {
                 self.save_config_task("Photo backup folder updated")
             }
             Message::DownloadDirPicked(None) | Message::PhotoDirPicked(None) => Task::none(),
-            Message::SendClipboard(fp) => {
-                let node = self.node.clone();
-                Task::perform(
-                    async move {
-                        let payload = tokio::task::spawn_blocking(read_clipboard)
-                            .await
-                            .ok()
-                            .flatten()
-                            .ok_or_else(|| "Clipboard is empty".to_string())?;
-                        let link = node.send_clipboard(&fp, &payload).await?;
-                        Ok(format!("Clipboard sent via {}", link.label()))
-                    },
-                    Message::ActionDone,
-                )
-            }
-            Message::PairWithPeer(fp) => {
-                if self.active_pair.is_some() {
-                    return Task::none();
-                }
-                let Some(peer) = self
-                    .peers
-                    .iter()
-                    .find(|p| p.fingerprint.eq_ignore_ascii_case(&fp))
-                else {
-                    return Task::none();
-                };
-                let Some(target) = peer.primary_host() else {
-                    self.set_toast("Peer has no reachable address", true);
-                    return Task::none();
-                };
-                let peer_name = peer.name.clone();
-                self.active_pair = Some(PairProgress {
-                    target: peer_name.clone(),
-                    peer_fp: Some(fp),
-                    stage: PairStage::Connecting,
-                    sas_code: None,
-                });
-                let node = self.node.clone();
-                Task::perform(
-                    async move {
-                        let (trusted, code) =
-                            node.pair_target_named(&target, Some(&peer_name)).await?;
-                        Ok(format!("Paired with {} (SAS {code})", trusted.name))
-                    },
-                    Message::ActionDone,
-                )
-            }
-            Message::UnpairPeer(fp) => {
-                let node = self.node.clone();
-                Task::perform(
-                    async move {
-                        node.unpair(&fp).await?;
-                        Ok("Device unpaired".to_string())
-                    },
-                    Message::ActionDone,
-                )
-            }
+            Message::SendClipboard(fp) => self.on_send_clipboard(fp),
+            Message::PairWithPeer(fp) => self.on_pair_with_peer(fp),
+            Message::UnpairPeer(fp) => self.on_unpair_peer(fp),
             Message::ManualPairChanged(v) => {
                 self.manual_pair_input = v;
                 Task::none()
             }
-            Message::SubmitManualPair => {
-                if self.active_pair.is_some() {
-                    return Task::none();
-                }
-                let target = self.manual_pair_input.trim().to_string();
-                if target.is_empty() {
-                    return Task::none();
-                }
-                self.manual_pair_input.clear();
-                self.active_pair = Some(PairProgress {
-                    target: target.clone(),
-                    peer_fp: None,
-                    stage: PairStage::Connecting,
-                    sas_code: None,
-                });
-                let node = self.node.clone();
-                Task::perform(
-                    async move {
-                        let (trusted, code) = node.pair_target(&target).await?;
-                        Ok(format!("Paired with {} (SAS {code})", trusted.name))
-                    },
-                    Message::ActionDone,
-                )
-            }
+            Message::SubmitManualPair => self.on_submit_manual_pair(),
             Message::QuickTextChanged(v) => {
                 self.quick_text = v;
                 Task::none()
             }
-            Message::SendNote => {
-                let Some(fp) = self.selected_fp.clone() else {
-                    self.set_toast("Select a paired device first", true);
-                    return Task::none();
-                };
-                let text = self.quick_text.trim().to_string();
-                if text.is_empty() {
-                    return Task::none();
-                }
-                self.quick_text.clear();
-                let node = self.node.clone();
-                Task::perform(
-                    async move {
-                        let link = node.send_note(&fp, &text).await?;
-                        Ok(format!("Note sent via {}", link.label()))
-                    },
-                    Message::ActionDone,
-                )
-            }
-            Message::SendUrl => {
-                let Some(fp) = self.selected_fp.clone() else {
-                    self.set_toast("Select a paired device first", true);
-                    return Task::none();
-                };
-                let raw = self.quick_text.trim().to_string();
-                if raw.is_empty() {
-                    return Task::none();
-                }
-                // Auto-prefix https:// when the user types a bare domain like example.com.
-                let candidate = if !raw.contains("://")
-                    && !raw.contains(char::is_whitespace)
-                    && raw.contains('.')
-                {
-                    format!("https://{raw}")
-                } else {
-                    raw
-                };
-                let url = match validate_open_url(&candidate) {
-                    Ok(valid) => valid,
-                    Err(err) => {
-                        self.set_toast(err, true);
-                        return Task::none();
-                    }
-                };
-                self.quick_text.clear();
-                let node = self.node.clone();
-                Task::perform(
-                    async move {
-                        let link = node.send_url(&fp, &url).await?;
-                        Ok(format!("Link opened on peer via {}", link.label()))
-                    },
-                    Message::ActionDone,
-                )
-            }
-            Message::RespondRequest(id, accept) => {
-                let node = self.node.clone();
-                self.pending.retain(|r| r.id != id);
-                Task::perform(
-                    async move {
-                        node.respond_request(id, accept).await;
-                        Ok(if accept {
-                            "Accepted".to_string()
-                        } else {
-                            "Declined".to_string()
-                        })
-                    },
-                    Message::ActionDone,
-                )
-            }
+            Message::SendNote => self.on_send_note(),
+            Message::SendUrl => self.on_send_url(),
+            Message::RespondRequest(id, accept) => self.on_respond_request(id, accept),
             Message::DismissTransfer => {
                 self.active_transfer = None;
                 Task::none()
             }
-            Message::CopyPairingUri => {
-                let uri = self.pairing_uri.clone();
-                if uri.is_empty() {
-                    return Task::none();
-                }
-                Task::perform(
-                    tokio::task::spawn_blocking(move || {
-                        write_clipboard(&ClipboardPayload::Text(uri))
-                            .map(|_| "Pairing URI copied".to_string())
-                    }),
-                    |r| Message::ActionDone(r.unwrap_or_else(|e| Err(e.to_string()))),
-                )
-            }
+            Message::CopyPairingUri => self.on_copy_pairing_uri(),
             Message::CopyText(s) => Task::perform(
                 tokio::task::spawn_blocking(move || {
                     write_clipboard(&ClipboardPayload::Text(s)).map(|_| "Copied".to_string())
                 }),
                 |r| Message::ActionDone(r.unwrap_or_else(|e| Err(e.to_string()))),
             ),
-            Message::OpenPath(path) => {
-                let target = if path.is_file() {
-                    path.parent().map(PathBuf::from).unwrap_or(path)
-                } else {
-                    path
-                };
-                Task::perform(
-                    tokio::task::spawn_blocking(move || {
-                        open_path_in_file_manager(&target).map(|_| "Opened folder".to_string())
-                    }),
-                    |r| Message::ActionDone(r.unwrap_or_else(|e| Err(e.to_string()))),
-                )
-            }
+            Message::OpenPath(path) => self.on_open_path(path),
             Message::DismissToast => {
                 self.toast = None;
                 Task::none()
@@ -744,20 +442,7 @@ impl DroplineApp {
                 self.refresh_theme_cache();
                 Task::none()
             }
-            Message::SaveSettings => {
-                if let Ok(port) = self.port_input.trim().parse::<u16>()
-                    && port > 0
-                {
-                    self.cfg.port = port;
-                }
-                let dir = self.download_dir_input.trim();
-                if !dir.is_empty() {
-                    self.cfg.download_dir = PathBuf::from(dir);
-                }
-                let photo_dir = self.photo_dir_input.trim();
-                self.cfg.photo_dir = (!photo_dir.is_empty()).then(|| PathBuf::from(photo_dir));
-                self.save_config_task("Settings saved")
-            }
+            Message::SaveSettings => self.on_save_settings(),
         }
     }
 

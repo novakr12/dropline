@@ -1,4 +1,4 @@
-use super::{DroplineNode, NodeEvent, SharedState};
+use super::{CLIPBOARD_TIMEOUT, DroplineNode, NodeEvent, SharedState};
 use crate::clipboard::{ClipboardPayload, MAX_AUTO_SYNC_IMAGE_BYTES, read_clipboard_async};
 use crate::discovery::{MdnsService, probe_endpoint, query_tailscale_status};
 use crate::protocol::Envelope;
@@ -225,7 +225,7 @@ async fn refresh_tailscale_and_trusted(state: &Arc<SharedState>) {
     while set.join_next().await.is_some() {}
 }
 
-async fn maybe_broadcast_clipboard(state: &Arc<SharedState>) {
+async fn maybe_broadcast_clipboard(state: &Arc<SharedState>, sends: &mut JoinSet<()>) {
     let cfg = state.config.read().await.clone();
     if !cfg.sync_clipboard {
         return;
@@ -251,15 +251,34 @@ async fn maybe_broadcast_clipboard(state: &Arc<SharedState>) {
     if is_image && payload.raw_bytes().len() > MAX_AUTO_SYNC_IMAGE_BYTES {
         return;
     }
-    for p in online_paired {
-        let ts_only = p.primary_link() == Some(LinkKind::Tailscale);
-        if is_image
-            && (p.os == OsKind::Android || (ts_only && !cfg.sync_clipboard_images_over_tailscale))
-        {
-            continue;
-        }
-        let send = node.send_clipboard(&p.fingerprint, &payload);
-        let _ = tokio::time::timeout(Duration::from_secs(30), send).await;
+    let targets = online_paired
+        .into_iter()
+        .filter(|p| {
+            let ts_only = p.primary_link() == Some(LinkKind::Tailscale);
+            !is_image
+                || (p.os != OsKind::Android
+                    && (!ts_only || cfg.sync_clipboard_images_over_tailscale))
+        })
+        .map(|p| p.fingerprint)
+        .collect();
+    send_clipboard_to_all(&node, targets, payload, sends);
+}
+
+pub(super) fn send_clipboard_to_all(
+    node: &DroplineNode,
+    targets: Vec<String>,
+    payload: ClipboardPayload,
+    sends: &mut JoinSet<()>,
+) {
+    *sends = JoinSet::new();
+    let payload = Arc::new(payload);
+    for fingerprint in targets {
+        let node = node.clone();
+        let payload = payload.clone();
+        sends.spawn(async move {
+            let send = node.send_clipboard(&fingerprint, &payload);
+            let _ = tokio::time::timeout(CLIPBOARD_TIMEOUT, send).await;
+        });
     }
 }
 
@@ -275,6 +294,8 @@ pub(crate) async fn run_clipboard_watcher(
             .await
             .record_remote_write(initial.sha256_hex());
     }
+
+    let mut sends = JoinSet::new();
 
     #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
@@ -299,7 +320,7 @@ pub(crate) async fn run_clipboard_watcher(
                 line = lines.next_line() => {
                     match line {
                         Ok(Some(_)) => {
-                            maybe_broadcast_clipboard(&state).await;
+                            maybe_broadcast_clipboard(&state, &mut sends).await;
                         }
                         Ok(None) | Err(_) => break,
                     }
@@ -320,7 +341,7 @@ pub(crate) async fn run_clipboard_watcher(
                 }
             }
             _ = interval.tick() => {
-                maybe_broadcast_clipboard(&state).await;
+                maybe_broadcast_clipboard(&state, &mut sends).await;
             }
         }
     }

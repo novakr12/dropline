@@ -402,6 +402,86 @@ async fn stranger_at_a_paired_address_receives_nothing() {
 }
 
 #[tokio::test]
+async fn unreachable_device_is_noticed_before_files_are_read() {
+    let (sender, receiver) = paired("offline").await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = closed.local_addr().unwrap().port();
+    drop(closed);
+    sender
+        .node
+        .inner
+        .update_peers(|store| store.peers[0].port = port)
+        .await
+        .unwrap();
+    let missing = sender.dir.join("missing.bin");
+
+    let error = sender
+        .node
+        .send_files(&receiver.fp(), vec![missing.clone()])
+        .await
+        .unwrap_err();
+    let reachable_error = {
+        let (sender, receiver) = paired("online").await;
+        sender
+            .node
+            .send_files(&receiver.fp(), vec![missing])
+            .await
+            .unwrap_err()
+    };
+
+    assert!(!error.contains("missing.bin"), "{error}");
+    assert!(reachable_error.contains("missing.bin"), "{reachable_error}");
+}
+
+#[tokio::test]
+async fn a_stuck_device_does_not_hold_up_the_clipboard_of_others() {
+    let sender = TestNode::start("clipboard-sender").await;
+    let mut listeners = Vec::new();
+    let mut targets = Vec::new();
+    for id in ["a", "b"] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer = TrustedPeer {
+            device_id: id.repeat(16),
+            name: id.to_string(),
+            os: OsKind::Linux,
+            fingerprint: id.repeat(64),
+            lan_ip: Some("127.0.0.1".to_string()),
+            direct_ip: None,
+            tailscale_ip: None,
+            magic_dns: None,
+            port: listener.local_addr().unwrap().port(),
+            paired_at_ms: 0,
+        };
+        targets.push(peer.fingerprint.clone());
+        sender
+            .node
+            .inner
+            .update_peers(|store| store.upsert(peer))
+            .await
+            .unwrap();
+        listeners.push(listener);
+    }
+    let mut sends = tokio::task::JoinSet::new();
+
+    background::send_clipboard_to_all(
+        &sender.node,
+        targets,
+        crate::clipboard::ClipboardPayload::Text("hello".to_string()),
+        &mut sends,
+    );
+
+    let mut open = Vec::new();
+    for listener in &listeners {
+        let connected = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await;
+        open.push(
+            connected
+                .expect("both devices are contacted at once")
+                .unwrap(),
+        );
+    }
+}
+
+#[tokio::test]
 async fn damaged_settings_and_peers_are_backed_up_before_being_replaced() {
     let (sender, receiver) = paired("damaged").await;
     for name in ["peers.json", "config.json"] {
