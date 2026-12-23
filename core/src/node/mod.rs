@@ -250,6 +250,7 @@ impl SharedState {
         if key == self.identity.fingerprint.to_ascii_lowercase() {
             return;
         }
+        let paired = self.peers.read().await.find_by_fp(&key).is_some();
         {
             let mut live = self.discovered.write().await;
             let now = unix_now_ms();
@@ -266,7 +267,6 @@ impl SharedState {
                     entry.endpoints.push(endpoint);
                 }
             } else {
-                let paired = self.peers.read().await.find_by_fp(&key).is_some();
                 live.insert(
                     key,
                     DiscoveredPeer {
@@ -422,15 +422,12 @@ impl DroplineNode {
     }
 
     pub async fn update_config(&self, cfg: Config) -> Result<(), String> {
-        let (name_changed, port_changed) = {
-            let prev = self.inner.config.read().await;
-            (
-                prev.device_name != cfg.device_name,
-                prev.port != cfg.port && !self.inner.local_addr.ip().is_loopback(),
-            )
-        };
+        let mut current = self.inner.config.write().await;
+        let name_changed = current.device_name != cfg.device_name;
+        let port_changed = current.port != cfg.port && !self.inner.local_addr.ip().is_loopback();
         save_config_to(&self.inner.config_dir, &cfg)?;
-        *self.inner.config.write().await = cfg;
+        *current = cfg;
+        drop(current);
         if name_changed {
             let cur = *self.inner.mdns_reload_tx.borrow();
             let _ = self.inner.mdns_reload_tx.send(cur.wrapping_add(1));
@@ -976,6 +973,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
         let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn finding_peers_while_the_list_reloads_does_not_freeze() {
+        let dir = temp_dir("peer-locks");
+        let lo = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+        let node = DroplineNode::start(dir.clone(), lo, false, false)
+            .await
+            .unwrap();
+        let mut tasks = Vec::new();
+        for worker in 0..12u32 {
+            let state = node.inner.clone();
+            tasks.push(tokio::spawn(async move {
+                for round in 0..300u32 {
+                    match worker % 3 {
+                        0 => drop(state.merged_peers().await),
+                        1 => state.reload_peers().await,
+                        _ => {
+                            let fp = format!("{:064x}", worker * 1000 + round);
+                            let endpoint = PeerEndpoint {
+                                host: "10.0.0.2".into(),
+                                port: 1,
+                                kind: LinkKind::Lan,
+                            };
+                            state
+                                .record_live_peer(
+                                    "id".into(),
+                                    "n".into(),
+                                    OsKind::Linux,
+                                    fp,
+                                    endpoint,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }));
+        }
+        let all = async {
+            for task in tasks {
+                task.await.unwrap();
+            }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_secs(20), all)
+                .await
+                .is_ok()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

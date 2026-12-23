@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.10
+Version:        0.1.11
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -24,6 +24,7 @@ Requires:       hicolor-icon-theme
 Recommends:     wl-clipboard
 Recommends:     xdg-utils
 Recommends:     libnotify
+Recommends:     curl
 
 %description
 Dropline is a lightweight, local-first cross-device tool built in Rust with
@@ -76,6 +77,11 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.11-1
+- Add a button that checks for new versions
+- Fix a freeze when a new device is found while the device list reloads
+- Keep typed notes and links when sending fails
+
 * Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.10-1
 - Check that the other device is reachable before reading the files
 - Send the clipboard to all devices at the same time

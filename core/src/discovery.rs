@@ -65,13 +65,14 @@ fn trim_dns_dot(raw: Option<String>) -> Option<String> {
 }
 
 pub async fn query_tailscale_status() -> Option<(TailscaleSelf, Vec<TailscalePeer>)> {
-    let fut = tokio::process::Command::new("tailscale")
-        .args(["status", "--json"])
+    let mut cmd = tokio::process::Command::new("tailscale");
+    cmd.args(["status", "--json"])
         .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output();
+        .stderr(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(crate::CREATE_NO_WINDOW);
 
-    let output = tokio::time::timeout(Duration::from_millis(1500), fut)
+    let output = tokio::time::timeout(Duration::from_millis(1500), cmd.output())
         .await
         .ok()?
         .ok()?;

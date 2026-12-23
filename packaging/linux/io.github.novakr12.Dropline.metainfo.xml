@@ -26,6 +26,17 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.11" date="2026-12-23">
+      <description>
+        <ul>
+          <li>Check for new versions from the settings.</li>
+          <li>Stop a freeze when a new device is found while the device list reloads.</li>
+          <li>Notes and links you typed come back when sending fails.</li>
+          <li>Show an error for a wrong port, and for links the other device couldn't open.</li>
+          <li>No more black windows flashing on Windows.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.10" date="2026-12-23">
       <description>
         <p>Sending to a device that is offline fails right away, and one slow device no longer holds up the clipboard for the others.</p>

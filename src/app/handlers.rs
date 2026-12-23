@@ -250,6 +250,7 @@ impl DroplineApp {
         if text.is_empty() {
             return Task::none();
         }
+        let typed = self.quick_text.clone();
         self.quick_text.clear();
         let node = self.node.clone();
         Task::perform(
@@ -257,7 +258,10 @@ impl DroplineApp {
                 let link = node.send_note(&fp, &text).await?;
                 Ok(format!("Note sent via {}", link.label()))
             },
-            Message::ActionDone,
+            move |result| Message::QuickSent {
+                typed: typed.clone(),
+                result,
+            },
         )
     }
 
@@ -284,6 +288,7 @@ impl DroplineApp {
                 return Task::none();
             }
         };
+        let typed = self.quick_text.clone();
         self.quick_text.clear();
         let node = self.node.clone();
         Task::perform(
@@ -291,7 +296,10 @@ impl DroplineApp {
                 let link = node.send_url(&fp, &url).await?;
                 Ok(format!("Link opened on peer via {}", link.label()))
             },
-            Message::ActionDone,
+            move |result| Message::QuickSent {
+                typed: typed.clone(),
+                result,
+            },
         )
     }
 
@@ -340,11 +348,14 @@ impl DroplineApp {
     }
 
     pub(super) fn on_save_settings(&mut self) -> Task<Message> {
-        if let Ok(port) = self.port_input.trim().parse::<u16>()
-            && port > 0
-        {
-            self.cfg.port = port;
-        }
+        let port = match self.port_input.trim().parse::<u16>() {
+            Ok(port) if port > 0 => port,
+            _ => {
+                self.set_toast("Enter a port between 1 and 65535", true);
+                return Task::none();
+            }
+        };
+        self.cfg.port = port;
         let dir = self.download_dir_input.trim();
         if !dir.is_empty() {
             self.cfg.download_dir = PathBuf::from(dir);

@@ -426,12 +426,16 @@ impl DroplineNode {
             sha256: payload.sha256_hex(),
         };
         write_envelope(&mut tls, &env).await?;
-        tls.write_all(bytes)
-            .await
-            .map_err(|e| format!("send clipboard bytes: {e}"))?;
-        tls.flush()
-            .await
-            .map_err(|e| format!("flush clipboard: {e}"))?;
+        tokio::time::timeout(super::CLIPBOARD_TIMEOUT, async {
+            tls.write_all(bytes)
+                .await
+                .map_err(|e| format!("send clipboard bytes: {e}"))?;
+            tls.flush()
+                .await
+                .map_err(|e| format!("flush clipboard: {e}"))
+        })
+        .await
+        .map_err(|_| "peer stopped receiving".to_string())??;
         Self::expect_ack(&mut tls, "clipboard push").await?;
         self.inner.emit_activity(
             &peer_name,

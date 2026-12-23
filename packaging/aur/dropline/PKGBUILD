@@ -1,5 +1,5 @@
 pkgname=dropline
-pkgver=0.1.10
+pkgver=0.1.11
 pkgrel=1
 pkgdesc='Local-first LAN and Tailscale file drop and clipboard sync'
 arch=('x86_64' 'aarch64')
@@ -14,6 +14,7 @@ optdepends=(
   'wl-clipboard: Wayland clipboard sync'
   'xdg-utils: open links and received files'
   'libnotify: desktop transfer notifications'
+  'curl: check for updates'
 )
 makedepends=('cargo')
 options=('!lto')

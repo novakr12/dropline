@@ -2,6 +2,7 @@ use super::{DroplineApp, Message, TAB_BAR_HEIGHT, TAB_BAR_WIDTH, TAB_WIDTH, Tab}
 use crate::theme::{self, ACCENT_PRESETS, Palette};
 use dropline_core::config::ThemeMode;
 use dropline_core::node::{PairStage, PendingKind};
+use dropline_core::updates::UpdateCheck;
 use dropline_core::{ActivityKind, LinkKind, TransferDirection, format_bytes, short_fingerprint};
 use iced::font::{self, Font};
 use iced::widget::{
@@ -887,10 +888,60 @@ impl DroplineApp {
         .width(Length::Fill)
         .style(theme::card_box(palette));
 
-        scrollable(column![pair_card, settings_card].spacing(12))
+        scrollable(column![pair_card, settings_card, self.view_version_card(palette)].spacing(12))
             .height(Length::Fill)
             .style(theme::scrollable_style(palette))
             .into()
+    }
+
+    fn view_version_card(&self, palette: Palette) -> Element<'_, Message> {
+        let mut label = format!("Dropline v{}", env!("CARGO_PKG_VERSION"));
+        match &self.update_check {
+            UpdateCheck::Idle => {}
+            UpdateCheck::Checking => label.push_str(" · Checking for updates…"),
+            UpdateCheck::UpToDate => label.push_str(" · You're up to date."),
+            UpdateCheck::Available(version) => {
+                label.push_str(&format!(" · Version {version} is out."));
+            }
+            UpdateCheck::Failed(err) => label.push_str(&format!(" · {err}")),
+        }
+        let color = match self.update_check {
+            UpdateCheck::Failed(_) => palette.danger,
+            _ => palette.muted,
+        };
+
+        let mut actions = row![].spacing(8).align_y(Alignment::Center);
+        if let UpdateCheck::Available(_) = self.update_check {
+            actions = actions.push(
+                button(text("Download").size(12))
+                    .padding([6, 14])
+                    .style(theme::primary_button(palette))
+                    .on_press(Message::OpenDownloads),
+            );
+        }
+        actions = actions.push(if self.update_check == UpdateCheck::Checking {
+            button(text("Checking…").size(12))
+                .padding([6, 12])
+                .style(theme::subtle_button(palette))
+        } else {
+            button(text("Check for updates").size(12))
+                .padding([6, 12])
+                .style(theme::subtle_button(palette))
+                .on_press(Message::CheckForUpdates)
+        });
+
+        container(
+            row![
+                text(label).size(12).color(color).width(Length::Fill),
+                actions
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([10, 14])
+        .width(Length::Fill)
+        .style(theme::card_box(palette))
+        .into()
     }
 
     fn view_footer(&self, palette: Palette) -> Element<'_, Message> {

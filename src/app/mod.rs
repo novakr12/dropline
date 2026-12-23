@@ -13,7 +13,10 @@ use dropline_core::identity::qr_matrix;
 use dropline_core::node::{
     DroplineNode, NodeEvent, PairProgress, PairStage, PendingKind, PendingRequest,
 };
-use dropline_core::notify::{open_path_in_file_manager, send_notification, validate_open_url};
+use dropline_core::notify::{
+    open_path_in_file_manager, open_url_safely, send_notification, validate_open_url,
+};
+use dropline_core::updates::{self, UpdateCheck};
 use dropline_core::{ActivityItem, DiscoveredPeer, TransferProgress, detect_local_ipv4};
 use iced::event::{self, Event, Status};
 use iced::futures::{SinkExt, Stream};
@@ -79,6 +82,10 @@ pub enum Message {
     OpenPath(PathBuf),
     DismissToast,
     ActionDone(Result<String, String>),
+    QuickSent {
+        typed: String,
+        result: Result<String, String>,
+    },
     InitLoaded {
         cfg: Config,
         peers: Vec<DiscoveredPeer>,
@@ -97,6 +104,9 @@ pub enum Message {
     SetThemeMode(ThemeMode),
     SetAccent(String),
     SaveSettings,
+    CheckForUpdates,
+    UpdateChecked(UpdateCheck),
+    OpenDownloads,
     FlushDroppedFiles(u64),
 }
 
@@ -151,6 +161,7 @@ pub struct DroplineApp {
     pub(super) photo_dir_input: String,
     cached_theme: Theme,
     pub(super) cached_palette: Palette,
+    pub(super) update_check: UpdateCheck,
 }
 
 impl DroplineApp {
@@ -188,6 +199,7 @@ impl DroplineApp {
             photo_dir_input,
             cached_theme,
             cached_palette,
+            update_check: UpdateCheck::default(),
         };
 
         let init = Task::perform(
@@ -400,6 +412,12 @@ impl DroplineApp {
                 }
                 Task::none()
             }
+            Message::QuickSent { typed, result } => {
+                if result.is_err() && self.quick_text.is_empty() {
+                    self.quick_text = typed;
+                }
+                self.update(Message::ActionDone(result))
+            }
             Message::SetDeviceName(v) => {
                 self.cfg.device_name = v;
                 Task::none()
@@ -443,6 +461,24 @@ impl DroplineApp {
                 Task::none()
             }
             Message::SaveSettings => self.on_save_settings(),
+            Message::CheckForUpdates => {
+                self.update_check = UpdateCheck::Checking;
+                Task::perform(
+                    updates::check(env!("CARGO_PKG_VERSION")),
+                    Message::UpdateChecked,
+                )
+            }
+            Message::UpdateChecked(result) => {
+                self.update_check = result;
+                Task::none()
+            }
+            Message::OpenDownloads => Task::perform(
+                tokio::task::spawn_blocking(|| {
+                    open_url_safely(updates::DOWNLOADS)
+                        .map(|()| "Opened the download page".to_string())
+                }),
+                |r| Message::ActionDone(r.unwrap_or_else(|e| Err(e.to_string()))),
+            ),
         }
     }
 

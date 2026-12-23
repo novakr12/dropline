@@ -585,7 +585,10 @@ impl Connection {
         };
         match validate_open_url(&url) {
             Ok(clean) => {
-                let _ = open_url_safely(&clean);
+                if let Err(err) = open_url_safely(&clean) {
+                    self.send_ack(false, Some(err)).await?;
+                    return Ok(());
+                }
                 let cfg = self.state.config.read().await.clone();
                 self.state.emit_activity(
                     &peer.name,

@@ -6,6 +6,7 @@ pub mod node;
 pub mod notify;
 pub mod protocol;
 pub mod tls;
+pub mod updates;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,6 +22,8 @@ pub const MAX_ENVELOPE_BYTES: usize = 64 * 1024;
 pub const MAX_TRUSTED_ENVELOPE_BYTES: usize = 4 * 1024 * 1024;
 pub const CHUNK_SIZE: usize = 256 * 1024;
 pub const MAX_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(target_os = "windows")]
+pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
