@@ -1,8 +1,11 @@
 use super::{CLIPBOARD_TIMEOUT, DroplineNode, NodeEvent, SharedState};
-use crate::clipboard::{ClipboardPayload, MAX_AUTO_SYNC_IMAGE_BYTES, read_clipboard_async};
+#[cfg(target_os = "linux")]
+use crate::clipboard::read_clipboard_async;
+use crate::clipboard::{ClipboardPayload, MAX_AUTO_SYNC_IMAGE_BYTES, read_arboard_clipboard_async};
+use crate::config::Config;
 use crate::discovery::{MdnsService, probe_endpoint, query_tailscale_status};
 use crate::protocol::Envelope;
-use crate::{LinkKind, OsKind, PeerEndpoint, detect_local_ipv4};
+use crate::{DiscoveredPeer, LinkKind, OsKind, PeerEndpoint, detect_local_ipv4};
 use mdns_sd::ServiceEvent;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,23 +14,20 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 const PEER_STALE_MS: u64 = 90_000;
+#[cfg(target_os = "linux")]
+const WATCH_RESTART_PAUSE: Duration = Duration::from_secs(5);
 
 async fn start_mdns_for(
     state: &SharedState,
 ) -> Option<(MdnsService, mdns_sd::Receiver<ServiceEvent>)> {
     let cfg = state.config.read().await.clone();
     let lan_ip = detect_local_ipv4();
-    let port = if state.local_addr.ip().is_loopback() {
-        state.local_addr.port()
-    } else {
-        cfg.port
-    };
     MdnsService::start(
         &state.identity.device_id,
         &cfg.device_name,
         OsKind::detect(),
         &state.identity.fingerprint,
-        port,
+        state.advertised_port,
         lan_ip.as_deref(),
     )
     .ok()
@@ -132,7 +132,7 @@ pub(crate) async fn run_discovery_loop(
 
 async fn refresh_tailscale_and_trusted(state: &Arc<SharedState>) {
     state.reload_peers().await;
-    let port = state.advertised_port().await;
+    let port = state.advertised_port;
     let our_hello = state.our_hello().await;
 
     if let Some((ts_self, ts_peers)) = query_tailscale_status().await {
@@ -225,19 +225,22 @@ async fn refresh_tailscale_and_trusted(state: &Arc<SharedState>) {
     while set.join_next().await.is_some() {}
 }
 
-async fn maybe_broadcast_clipboard(state: &Arc<SharedState>, sends: &mut JoinSet<()>) {
+async fn clipboard_receivers(state: &SharedState) -> Option<(Config, Vec<DiscoveredPeer>)> {
     let cfg = state.config.read().await.clone();
     if !cfg.sync_clipboard {
-        return;
+        return None;
     }
     let peers = state.merged_peers().await;
     let online_paired: Vec<_> = peers.into_iter().filter(|p| p.paired && p.online).collect();
-    if online_paired.is_empty() {
-        return;
-    }
-    let Some(payload) = read_clipboard_async().await else {
-        return;
-    };
+    (!online_paired.is_empty()).then_some((cfg, online_paired))
+}
+
+async fn broadcast_clipboard(
+    state: &Arc<SharedState>,
+    sends: &mut JoinSet<()>,
+    (cfg, online_paired): (Config, Vec<DiscoveredPeer>),
+    payload: ClipboardPayload,
+) {
     let hash = payload.sha256_hex();
     let should_send = state.clipboard_guard.lock().await.should_broadcast(&hash);
     if !should_send {
@@ -286,63 +289,101 @@ pub(crate) async fn run_clipboard_watcher(
     state: Arc<SharedState>,
     mut stop: watch::Receiver<bool>,
 ) {
-    // Seed guard with current clipboard so startup does not broadcast stale content.
-    if let Some(initial) = read_clipboard_async().await {
-        state
-            .clipboard_guard
-            .lock()
-            .await
-            .record_remote_write(initial.sha256_hex());
+    tokio::select! {
+        _ = stop.wait_for(|stopped| *stopped) => {}
+        () = watch_clipboard(&state) => {}
     }
+}
 
+async fn watch_clipboard(state: &Arc<SharedState>) {
     let mut sends = JoinSet::new();
 
     #[cfg(target_os = "linux")]
-    if std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && let Ok(mut child) = tokio::process::Command::new("wl-paste")
-            .args(["--watch", "printf", "1\n"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-        && let Some(stdout) = child.stdout.take()
-    {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut lines = BufReader::new(stdout).lines();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        let mut supported = false;
         loop {
-            tokio::select! {
-                changed = stop.changed() => {
-                    if changed.is_ok() && *stop.borrow() {
-                        return;
-                    }
-                }
-                line = lines.next_line() => {
-                    match line {
-                        Ok(Some(_)) => {
-                            maybe_broadcast_clipboard(&state, &mut sends).await;
-                        }
-                        Ok(None) | Err(_) => break,
-                    }
-                }
+            // Seed guard with current clipboard so startup does not broadcast stale content.
+            if let Some(initial) = read_clipboard_async().await {
+                remember_clipboard(state, &initial).await;
             }
+            supported |= watch_wayland_clipboard("wl-paste", state, &mut sends).await;
+            if !supported {
+                break;
+            }
+            tokio::time::sleep(WATCH_RESTART_PAUSE).await;
         }
     }
 
     // Fallback polling when wl-paste --watch is unavailable or on non-Wayland platforms.
     let mut interval = tokio::time::interval(Duration::from_millis(1200));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
+    let mut stale = true;
     loop {
-        tokio::select! {
-            changed = stop.changed() => {
-                if changed.is_ok() && *stop.borrow() {
-                    break;
-                }
-            }
-            _ = interval.tick() => {
-                maybe_broadcast_clipboard(&state, &mut sends).await;
+        interval.tick().await;
+        poll_clipboard(
+            state,
+            &mut sends,
+            &mut stale,
+            read_arboard_clipboard_async(),
+        )
+        .await;
+    }
+}
+
+async fn remember_clipboard(state: &SharedState, payload: &ClipboardPayload) {
+    let hash = payload.sha256_hex();
+    state.clipboard_guard.lock().await.record_remote_write(hash);
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn watch_wayland_clipboard(
+    program: &str,
+    state: &Arc<SharedState>,
+    sends: &mut JoinSet<()>,
+) -> bool {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut printed = false;
+    if let Ok(mut child) = tokio::process::Command::new(program)
+        .args(["--watch", "printf", "1\n"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        && let Some(stdout) = child.stdout.take()
+    {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(_)) = lines.next_line().await {
+            printed = true;
+            if let Some(receivers) = clipboard_receivers(state).await
+                && let Some(payload) = read_clipboard_async().await
+            {
+                broadcast_clipboard(state, sends, receivers, payload).await;
             }
         }
+    }
+    printed
+}
+
+pub(super) async fn poll_clipboard(
+    state: &Arc<SharedState>,
+    sends: &mut JoinSet<()>,
+    stale: &mut bool,
+    read: impl Future<Output = Option<ClipboardPayload>>,
+) {
+    let Some(receivers) = clipboard_receivers(state).await else {
+        *stale = true;
+        return;
+    };
+    let received_image = std::mem::take(&mut state.clipboard_guard.lock().await.received_image);
+    let payload = read.await;
+    let unsent_earlier = std::mem::take(stale);
+    let Some(payload) = payload else {
+        return;
+    };
+    if unsent_earlier || (received_image && matches!(payload, ClipboardPayload::ImagePng(_))) {
+        remember_clipboard(state, &payload).await;
+    } else {
+        broadcast_clipboard(state, sends, receivers, payload).await;
     }
 }

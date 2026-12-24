@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.11
+Version:        0.1.12
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -77,6 +77,14 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Thu Dec 24 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.12-1
+- Backed up photos are confirmed only once they are safely on disk
+- On GNOME, clipboard sync no longer takes the keyboard focus
+- Sending the same clipboard text again works, and old text no longer replaces newer text
+- Files with a colon in the name can be sent
+- Only your own devices are selected automatically
+- Changing the port no longer breaks new pairings
+
 * Wed Dec 23 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.11-1
 - Add a button that checks for new versions
 - Fix a freeze when a new device is found while the device list reloads

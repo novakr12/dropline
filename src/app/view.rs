@@ -619,8 +619,6 @@ impl DroplineApp {
                     | ActivityKind::NoteSent
                     | ActivityKind::UrlReceived
                     | ActivityKind::UrlSent
-                    | ActivityKind::ClipboardReceived
-                    | ActivityKind::ClipboardSent
             ) {
                 actions = actions.push(
                     button(text("Copy").size(11))

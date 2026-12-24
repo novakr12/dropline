@@ -26,6 +26,18 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.12" date="2026-12-24">
+      <description>
+        <ul>
+          <li>Backed up photos are confirmed only once they are safely on disk.</li>
+          <li>On GNOME, clipboard sync no longer takes the keyboard focus.</li>
+          <li>Sending the same clipboard text again works, and old text no longer replaces newer text.</li>
+          <li>Files with a colon in the name can be sent.</li>
+          <li>Only your own devices are selected automatically.</li>
+          <li>Changing the port no longer breaks new pairings.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.11" date="2026-12-23">
       <description>
         <ul>

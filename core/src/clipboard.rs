@@ -65,6 +65,7 @@ pub struct ClipboardGuard {
     last_hash: Option<String>,
     last_remote_write: Option<Instant>,
     last_local_change: Option<Instant>,
+    pub(crate) received_image: bool,
 }
 
 impl ClipboardGuard {
@@ -89,9 +90,8 @@ impl ClipboardGuard {
 
     /// Returns true if a remote clipboard payload that began arriving at `arrived` should
     /// overwrite the local clipboard. Only our own clock is used; device clocks may disagree.
-    pub fn should_accept_remote(&self, hash: &str, arrived: Instant) -> bool {
-        self.last_hash.as_deref() != Some(hash)
-            && self.last_local_change.is_none_or(|t| t <= arrived)
+    pub fn should_accept_remote(&self, arrived: Instant) -> bool {
+        self.last_local_change.is_none_or(|t| t <= arrived)
     }
 }
 
@@ -128,6 +128,10 @@ pub async fn read_clipboard_async() -> Option<ClipboardPayload> {
             Err(_) => return None,
         }
     }
+    read_arboard_clipboard_async().await
+}
+
+pub async fn read_arboard_clipboard_async() -> Option<ClipboardPayload> {
     tokio::time::timeout(
         Duration::from_millis(1500),
         tokio::task::spawn_blocking(read_arboard_clipboard),
@@ -422,18 +426,17 @@ mod tests {
     }
 
     #[test]
-    fn guard_rejects_duplicates_and_clips_older_than_a_local_copy() {
+    fn guard_accepts_repeats_but_not_clips_older_than_a_local_copy() {
         let mut guard = ClipboardGuard::default();
         let before = Instant::now();
         std::thread::sleep(Duration::from_millis(2));
         assert!(guard.should_broadcast("local"));
         let after = Instant::now();
 
-        assert!(!guard.should_accept_remote("local", after), "duplicate");
-        assert!(
-            !guard.should_accept_remote("remote", before),
-            "local copy is newer"
-        );
-        assert!(guard.should_accept_remote("remote", after));
+        assert!(!guard.should_accept_remote(before), "local copy is newer");
+        assert!(guard.should_accept_remote(after));
+        guard.record_remote_write("remote".to_string());
+        assert!(guard.should_accept_remote(after), "repeated text");
+        assert!(!guard.should_broadcast("remote"), "echo");
     }
 }

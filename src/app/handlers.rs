@@ -16,15 +16,18 @@ impl DroplineApp {
         self.peers = peers;
         self.tailscale_self = ts;
         self.set_pairing_uri(uri);
-        if self.selected_fp.is_none() {
-            self.selected_fp = self
-                .peers
-                .iter()
-                .find(|p| p.paired && p.online)
-                .or_else(|| self.peers.first())
-                .map(|p| p.fingerprint.clone());
-        }
+        self.update_selection();
         Task::none()
+    }
+
+    fn update_selection(&mut self) {
+        let chosen = choose_peer(
+            &self.peers,
+            self.selected_fp.as_deref(),
+            self.selected_by_user,
+        );
+        self.selected_by_user &= chosen == self.selected_fp;
+        self.selected_fp = chosen;
     }
 
     pub(super) fn on_node_event(&mut self, ev: NodeEvent) -> Task<Message> {
@@ -32,18 +35,7 @@ impl DroplineApp {
             NodeEvent::ShowWindow => Task::none(),
             NodeEvent::PeersUpdated(list) => {
                 self.peers = list;
-                if self
-                    .selected_fp
-                    .as_deref()
-                    .is_none_or(|fp| !self.peers.iter().any(|p| p.fingerprint == fp))
-                {
-                    self.selected_fp = self
-                        .peers
-                        .iter()
-                        .find(|p| p.paired && p.online)
-                        .or_else(|| self.peers.first())
-                        .map(|p| p.fingerprint.clone());
-                }
+                self.update_selection();
                 Task::none()
             }
             NodeEvent::IncomingRequest(req) => {
@@ -82,10 +74,6 @@ impl DroplineApp {
             NodeEvent::TailscaleUpdated(ts) => {
                 self.tailscale_self = ts;
                 self.refresh_uri_task()
-            }
-            NodeEvent::StatusNotice(text) => {
-                self.set_toast(text, false);
-                Task::none()
             }
         }
     }

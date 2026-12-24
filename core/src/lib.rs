@@ -341,10 +341,14 @@ pub fn sanitize_rel_path(raw: &str) -> Option<PathBuf> {
         if part.is_empty() || part == "." {
             continue;
         }
-        if part == ".." || part.contains(':') {
+        if part == ".." {
             return None;
         }
-        let path = Path::new(part);
+        let part = part.replace(
+            |c: char| c == ':' || (cfg!(windows) && "<>\"|?*".contains(c)),
+            "_",
+        );
+        let path = Path::new(&part);
         let mut comps = path.components();
         match (comps.next(), comps.next()) {
             (Some(Component::Normal(seg)), None) => clean.push(seg),

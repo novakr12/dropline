@@ -664,3 +664,208 @@ async fn backup_uses_the_photo_folder_and_is_refused_while_it_is_missing() {
     assert_eq!(names_in(&photos.join("Pixel/2026-12")), ["a.jpg"]);
     assert!(!computer.downloads().join("Photos").exists());
 }
+
+#[tokio::test]
+async fn notes_links_and_clipboard_only_go_to_paired_devices() {
+    let sender = TestNode::start("unpaired-sender").await;
+    let nearby = TestNode::start("unpaired-nearby").await;
+    sender
+        .node
+        .inner
+        .record_live_peer(
+            "id".to_string(),
+            "Nearby".to_string(),
+            OsKind::Linux,
+            nearby.fp(),
+            PeerEndpoint {
+                host: "127.0.0.1".to_string(),
+                port: nearby.node.local_addr().port(),
+                kind: LinkKind::Lan,
+            },
+        )
+        .await;
+
+    let errors = [
+        sender.node.send_note(&nearby.fp(), "hi").await.unwrap_err(),
+        sender
+            .node
+            .send_url(&nearby.fp(), "https://example.com")
+            .await
+            .unwrap_err(),
+        sender
+            .node
+            .send_clipboard(
+                &nearby.fp(),
+                &crate::clipboard::ClipboardPayload::Text("hi".to_string()),
+            )
+            .await
+            .unwrap_err(),
+    ];
+
+    for error in &errors {
+        assert_eq!(error, "pair with this device first");
+    }
+}
+
+#[tokio::test]
+async fn paired_devices_win_when_a_name_matches_several() {
+    let node = TestNode::start("find-peer").await;
+    let peer = |id: &str, name: &str| TrustedPeer {
+        device_id: id.repeat(16),
+        name: name.to_string(),
+        os: OsKind::Linux,
+        fingerprint: id.repeat(64),
+        lan_ip: None,
+        direct_ip: None,
+        tailscale_ip: None,
+        magic_dns: None,
+        port: 1,
+        paired_at_ms: 0,
+    };
+    node.node
+        .inner
+        .update_peers(|store| {
+            store.upsert(peer("a", "Office laptop"));
+            store.upsert(peer("b", "Laptop"));
+        })
+        .await
+        .unwrap();
+    for (id, name) in [("c", "Laptop"), ("d", "Tablet")] {
+        node.node
+            .inner
+            .record_live_peer(
+                id.repeat(16),
+                name.to_string(),
+                OsKind::Linux,
+                id.repeat(64),
+                PeerEndpoint {
+                    host: "127.0.0.1".to_string(),
+                    port: 1,
+                    kind: LinkKind::Lan,
+                },
+            )
+            .await;
+    }
+
+    let laptop = node.node.find_peer("laptop").await.unwrap();
+    let office = node.node.find_peer("office").await.unwrap();
+    let tablet = node.node.find_peer("tablet").await.unwrap();
+
+    assert_eq!(laptop.fingerprint, "b".repeat(64));
+    assert_eq!(office.fingerprint, "a".repeat(64));
+    assert_eq!(tablet.fingerprint, "d".repeat(64));
+}
+
+#[tokio::test]
+async fn devices_are_told_the_port_that_is_really_open() {
+    let node = TestNode::start("port").await;
+    let open = node.node.local_addr().port();
+    let mut cfg = node.node.config().await;
+    cfg.port = open;
+    assert!(!node.node.update_config(cfg.clone()).await.unwrap());
+    let configured = if open == 1 { 2 } else { 1 };
+    cfg.port = configured;
+    assert!(node.node.update_config(cfg).await.unwrap());
+
+    let uri = crate::identity::PairingInfo::from_uri(&node.node.pairing_uri().await).unwrap();
+    assert_eq!(uri.port, open);
+    let Envelope::Hello { port, .. } = node.node.inner.our_hello().await else {
+        panic!("not a hello");
+    };
+    assert_eq!(port, open);
+
+    let cli = DroplineNode::start(
+        node.dir.clone(),
+        Some(SocketAddr::from(([0, 0, 0, 0], 0))),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cli.inner.advertised_port, configured);
+    cli.shutdown();
+}
+
+#[tokio::test]
+async fn old_copies_and_received_images_are_not_sent_by_polling() {
+    let computer = TestNode::start("stale-clipboard").await;
+    let nearby = TestNode::start("stale-clipboard-peer").await;
+    computer.trust(&nearby).await;
+    let state = &computer.node.inner;
+    let copied = |text: &str| {
+        let payload = crate::clipboard::ClipboardPayload::Text(text.to_string());
+        std::future::ready(Some(payload))
+    };
+    let mut sends = tokio::task::JoinSet::new();
+    let mut stale = false;
+
+    background::poll_clipboard(state, &mut sends, &mut stale, copied("old")).await;
+    let endpoint = PeerEndpoint {
+        host: "127.0.0.1".to_string(),
+        port: 1,
+        kind: LinkKind::Lan,
+    };
+    state
+        .record_live_peer(
+            "id".to_string(),
+            "peer".to_string(),
+            OsKind::Linux,
+            nearby.fp(),
+            endpoint,
+        )
+        .await;
+    background::poll_clipboard(state, &mut sends, &mut stale, copied("old")).await;
+    background::poll_clipboard(state, &mut sends, &mut stale, copied("old")).await;
+    assert!(sends.is_empty());
+
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    background::poll_clipboard(state, &mut sends, &mut stale, copied("new")).await;
+    assert_eq!(sends.len(), 1);
+
+    let image = |bytes: &[u8]| {
+        let payload = crate::clipboard::ClipboardPayload::ImagePng(bytes.to_vec());
+        std::future::ready(Some(payload))
+    };
+    sends = tokio::task::JoinSet::new();
+    state.clipboard_guard.lock().await.received_image = true;
+    for _ in 0..2 {
+        background::poll_clipboard(state, &mut sends, &mut stale, image(b"encoded again")).await;
+        tokio::time::sleep(Duration::from_millis(260)).await;
+    }
+    assert!(sends.is_empty(), "echo of a received image");
+    background::poll_clipboard(state, &mut sends, &mut stale, image(b"copied here")).await;
+    assert_eq!(sends.len(), 1);
+
+    sends = tokio::task::JoinSet::new();
+    state.clipboard_guard.lock().await.received_image = true;
+    background::poll_clipboard(state, &mut sends, &mut stale, copied("text")).await;
+    assert_eq!(sends.len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn watching_is_unsupported_only_when_nothing_was_ever_printed() {
+    let node = TestNode::start("watch").await;
+    let mut sends = tokio::task::JoinSet::new();
+    for (program, supported) in [("echo", true), ("true", false), ("no-such-program", false)] {
+        let printed =
+            background::watch_wayland_clipboard(program, &node.node.inner, &mut sends).await;
+        assert_eq!(printed, supported, "{program}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn photo_that_cannot_be_synced_to_disk_is_removed_and_reported() {
+    let dir = temp_dir("sync");
+    let saved = dir.join("a.jpg");
+    std::os::unix::fs::symlink("/dev/null", &saved).unwrap();
+
+    let error = crate::protocol::keep_one_copy(&dir, &meta("a.jpg", b"x"), saved)
+        .await
+        .unwrap_err();
+
+    assert!(error.contains("to disk"), "{error}");
+    assert_eq!(names_in(&dir), [""; 0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

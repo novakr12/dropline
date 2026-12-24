@@ -331,10 +331,23 @@ async fn move_into_place(
     Ok(final_path)
 }
 
-pub async fn keep_one_copy(download_dir: &Path, meta: &FileMeta, saved: PathBuf) -> PathBuf {
-    let Some(rel) = sanitize_rel_path(&meta.rel_path) else {
-        return saved;
-    };
+async fn sync_to_disk(path: &Path) -> std::io::Result<()> {
+    tokio::fs::OpenOptions::new()
+        .read(true)
+        .write(cfg!(windows))
+        .open(path)
+        .await?
+        .sync_all()
+        .await
+}
+
+pub async fn keep_one_copy(
+    download_dir: &Path,
+    meta: &FileMeta,
+    saved: PathBuf,
+) -> Result<PathBuf, String> {
+    let rel = sanitize_rel_path(&meta.rel_path)
+        .ok_or_else(|| format!("rejected unsafe path: {}", meta.rel_path))?;
     for existing in dest_candidates(download_dir, &rel).take_while(|path| *path != saved) {
         let same_size = tokio::fs::symlink_metadata(&existing)
             .await
@@ -342,12 +355,17 @@ pub async fn keep_one_copy(download_dir: &Path, meta: &FileMeta, saved: PathBuf)
         if same_size
             && let Ok((_, sha)) = hash_file(&existing).await
             && sha.eq_ignore_ascii_case(&meta.sha256)
+            && sync_to_disk(&existing).await.is_ok()
         {
             let _ = tokio::fs::remove_file(&saved).await;
-            return existing;
+            return Ok(existing);
         }
     }
-    saved
+    if let Err(err) = sync_to_disk(&saved).await {
+        let _ = tokio::fs::remove_file(&saved).await;
+        return Err(format!("write {} to disk: {err}", saved.display()));
+    }
+    Ok(saved)
 }
 
 async fn reserve_dest_path(download_dir: &Path, rel: &Path) -> std::io::Result<PathBuf> {

@@ -142,6 +142,7 @@ pub struct DroplineApp {
     last_frame: Option<Instant>,
     pub(super) peers: Vec<DiscoveredPeer>,
     pub(super) selected_fp: Option<String>,
+    selected_by_user: bool,
     pub(super) pending: Vec<PendingRequest>,
     pub(super) active_pair: Option<PairProgress>,
     pub(super) active_transfer: Option<TransferProgress>,
@@ -180,6 +181,7 @@ impl DroplineApp {
             last_frame: None,
             peers: Vec::new(),
             selected_fp: None,
+            selected_by_user: false,
             pending: Vec::new(),
             active_pair: None,
             active_transfer: None,
@@ -335,9 +337,13 @@ impl DroplineApp {
             }
             Message::SelectPeer(fp) => {
                 self.selected_fp = Some(fp);
+                self.selected_by_user = true;
                 Task::none()
             }
-            Message::PickFiles => Task::perform(pick_files_dialog(), Message::FilesPicked),
+            Message::PickFiles => {
+                self.selected_by_user = self.selected_fp.is_some();
+                Task::perform(pick_files_dialog(), Message::FilesPicked)
+            }
             Message::FlushDroppedFiles(generation) => {
                 if let Some(paths) = self.drop_batch.take_if_current(generation) {
                     self.send_files_task(paths)
@@ -487,8 +493,13 @@ impl DroplineApp {
         let node = self.node.clone();
         Task::perform(
             async move {
-                node.update_config(cfg).await?;
-                Ok(done.to_string())
+                Ok(if node.update_config(cfg).await? {
+                    format!(
+                        "{done} (quit Dropline from the tray and start it again to apply the port change)"
+                    )
+                } else {
+                    done.to_string()
+                })
             },
             Message::ActionDone,
         )
@@ -639,6 +650,15 @@ pub fn run_gui(node: DroplineNode, cfg: Config, hidden: bool) -> iced::Result {
     result
 }
 
+fn choose_peer(peers: &[DiscoveredPeer], selected: Option<&str>, by_user: bool) -> Option<String> {
+    peers
+        .iter()
+        .find(|p| Some(p.fingerprint.as_str()) == selected && (by_user || (p.paired && p.online)))
+        .or_else(|| peers.iter().find(|p| p.paired && p.online))
+        .or_else(|| peers.iter().find(|p| p.paired))
+        .map(|p| p.fingerprint.clone())
+}
+
 fn photo_dir_text(cfg: &Config) -> String {
     cfg.photo_dir
         .as_ref()
@@ -672,5 +692,76 @@ mod tests {
             ])
         );
         assert_eq!(batch.take_if_current(g3), None);
+    }
+
+    fn peer(fp: &str, paired: bool, online: bool) -> DiscoveredPeer {
+        DiscoveredPeer {
+            device_id: fp.to_string(),
+            name: fp.to_string(),
+            os: Default::default(),
+            fingerprint: fp.to_string(),
+            endpoints: Vec::new(),
+            paired,
+            online,
+            last_seen_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn picked_files_go_to_the_device_that_was_shown() {
+        let dir = std::env::temp_dir().join(format!("dropline-pick-{}", std::process::id()));
+        let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+        let node = DroplineNode::start(dir.clone(), Some(loopback), false, false)
+            .await
+            .unwrap();
+        let (mut app, _) = DroplineApp::boot(node.clone(), Config::default(), true);
+        let peers = |online| {
+            let list = vec![peer("desktop", true, online), peer("laptop", true, true)];
+            Message::Node(NodeEvent::PeersUpdated(list))
+        };
+
+        let _ = app.update(peers(true));
+        let _ = app.update(Message::PickFiles);
+        let _ = app.update(peers(false));
+
+        assert_eq!(app.selected_fp.as_deref(), Some("desktop"));
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_paired_devices_are_chosen_automatically() {
+        assert_eq!(
+            choose_peer(&[peer("stranger", false, true)], None, false).as_deref(),
+            None
+        );
+        let mixed = [peer("stranger", false, true), peer("mine", true, false)];
+        assert_eq!(choose_peer(&mixed, None, false).as_deref(), Some("mine"));
+        assert_eq!(
+            choose_peer(&mixed, Some("stranger"), true).as_deref(),
+            Some("stranger")
+        );
+        assert_eq!(
+            choose_peer(&mixed, Some("stranger"), false).as_deref(),
+            Some("mine")
+        );
+        let both_online = [peer("mine", true, true), peer("other", true, true)];
+        assert_eq!(
+            choose_peer(&both_online, Some("other"), false).as_deref(),
+            Some("other")
+        );
+        let other_offline = [peer("mine", true, true), peer("other", true, false)];
+        assert_eq!(
+            choose_peer(&other_offline, Some("other"), false).as_deref(),
+            Some("mine")
+        );
+        assert_eq!(
+            choose_peer(&other_offline, Some("other"), true).as_deref(),
+            Some("other")
+        );
+        assert_eq!(
+            choose_peer(&[peer("mine", true, true)], Some("gone"), true).as_deref(),
+            Some("mine")
+        );
     }
 }

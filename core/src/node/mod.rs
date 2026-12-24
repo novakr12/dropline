@@ -74,7 +74,6 @@ pub enum NodeEvent {
     TransferUpdated(TransferProgress),
     ActivityAdded(ActivityItem),
     TailscaleUpdated(Option<TailscaleSelf>),
-    StatusNotice(String),
     ShowWindow,
 }
 
@@ -84,6 +83,7 @@ pub(crate) struct SharedState {
     pub client_cfg: Arc<ClientConfig>,
     pub server_cfg: Arc<ServerConfig>,
     pub local_addr: SocketAddr,
+    pub advertised_port: u16,
     pub config: RwLock<Config>,
     pub peers: RwLock<PeerStore>,
     pub discovered: RwLock<HashMap<String, DiscoveredPeer>>,
@@ -137,17 +137,6 @@ impl SharedState {
         }
     }
 
-    /// Advertise the configured listening port for normal nodes so CLI ephemeral
-    /// sockets (`0.0.0.0:0`) don't overwrite the peer's saved port. Loopback test
-    /// nodes (`127.0.0.1:0`) advertise their actual bound ephemeral port.
-    pub(crate) async fn advertised_port(&self) -> u16 {
-        if self.local_addr.ip().is_loopback() {
-            self.local_addr.port()
-        } else {
-            self.config.read().await.port
-        }
-    }
-
     pub(crate) async fn reload_peers(&self) {
         let mut store = self.peers.write().await;
         if let Some(disk) = load_peers_from(&self.config_dir) {
@@ -170,17 +159,12 @@ impl SharedState {
     pub(crate) async fn our_hello(&self) -> Envelope {
         let cfg = self.config.read().await.clone();
         let ts = self.tailscale_self.read().await.clone();
-        let port = if self.local_addr.ip().is_loopback() {
-            self.local_addr.port()
-        } else {
-            cfg.port
-        };
         Envelope::Hello {
             version: PROTOCOL_VERSION,
             device_id: self.identity.device_id.clone(),
             name: cfg.device_name,
             os: OsKind::detect(),
-            port,
+            port: self.advertised_port,
             lan_ip: self.advertised_lan_ip(),
             tailscale_ip: ts.as_ref().and_then(|t| t.ip.clone()),
             magic_dns: ts.and_then(|t| t.magic_dns),
@@ -348,6 +332,11 @@ impl DroplineNode {
         let local_addr = listener
             .local_addr()
             .map_err(|e| format!("local_addr: {e}"))?;
+        let advertised_port = if bind_addr.port() == 0 && !bind_addr.ip().is_loopback() {
+            config.port
+        } else {
+            local_addr.port()
+        };
 
         let download_dir = config.download_dir.clone();
         tokio::spawn(async move {
@@ -365,6 +354,7 @@ impl DroplineNode {
             client_cfg,
             server_cfg,
             local_addr,
+            advertised_port,
             config: RwLock::new(config),
             peers: RwLock::new(peers),
             discovered: RwLock::new(HashMap::new()),
@@ -421,10 +411,10 @@ impl DroplineNode {
         self.inner.config.read().await.clone()
     }
 
-    pub async fn update_config(&self, cfg: Config) -> Result<(), String> {
+    pub async fn update_config(&self, cfg: Config) -> Result<bool, String> {
         let mut current = self.inner.config.write().await;
         let name_changed = current.device_name != cfg.device_name;
-        let port_changed = current.port != cfg.port && !self.inner.local_addr.ip().is_loopback();
+        let restart_needed = cfg.port != self.inner.advertised_port;
         save_config_to(&self.inner.config_dir, &cfg)?;
         *current = cfg;
         drop(current);
@@ -432,13 +422,7 @@ impl DroplineNode {
             let cur = *self.inner.mdns_reload_tx.borrow();
             let _ = self.inner.mdns_reload_tx.send(cur.wrapping_add(1));
         }
-        let msg = if port_changed {
-            "Settings saved (restart to apply port change)"
-        } else {
-            "Settings saved"
-        };
-        self.inner.emit(NodeEvent::StatusNotice(msg.to_string()));
-        Ok(())
+        Ok(restart_needed)
     }
 
     pub async fn tailscale_self(&self) -> Option<TailscaleSelf> {
@@ -448,15 +432,10 @@ impl DroplineNode {
     pub async fn pairing_uri(&self) -> String {
         let cfg = self.inner.config.read().await.clone();
         let ts = self.inner.tailscale_self.read().await.clone();
-        let port = if self.inner.local_addr.ip().is_loopback() {
-            self.inner.local_addr.port()
-        } else {
-            cfg.port
-        };
         PairingInfo {
             name: cfg.device_name,
             fingerprint: self.inner.identity.fingerprint.clone(),
-            port,
+            port: self.inner.advertised_port,
             lan_ip: self.inner.advertised_lan_ip(),
             tailscale_ip: ts.as_ref().and_then(|t| t.ip.clone()),
             magic_dns: ts.and_then(|t| t.magic_dns),
@@ -503,12 +482,14 @@ impl DroplineNode {
     pub async fn find_peer(&self, query: &str) -> Option<DiscoveredPeer> {
         let q = query.trim().to_ascii_lowercase();
         let peers = self.inner.merged_peers().await;
-        peers.into_iter().find(|p| {
-            p.fingerprint.to_ascii_lowercase().starts_with(&q)
-                || p.device_id.to_ascii_lowercase() == q
-                || p.name.to_ascii_lowercase() == q
-                || p.name.to_ascii_lowercase().contains(&q)
-        })
+        peers
+            .into_iter()
+            .filter(|p| {
+                p.fingerprint.to_ascii_lowercase().starts_with(&q)
+                    || p.device_id.to_ascii_lowercase() == q
+                    || p.name.to_ascii_lowercase().contains(&q)
+            })
+            .min_by_key(|p| (!p.paired, p.name.to_ascii_lowercase() != q))
     }
 
     pub(crate) async fn resolve_peer_endpoints(
@@ -536,6 +517,16 @@ impl DroplineNode {
         let (tls, link, _) =
             connect_to_endpoints(&endpoints, self.inner.client_cfg.clone(), Some(peer_fp)).await?;
         Ok((peer_name, tls, link))
+    }
+
+    pub(crate) async fn connect_paired(
+        &self,
+        peer_fp: &str,
+    ) -> Result<(String, TlsStream<TcpStream>, LinkKind), String> {
+        if self.inner.peers.read().await.find_by_fp(peer_fp).is_none() {
+            return Err("pair with this device first".to_string());
+        }
+        self.connect_verified(peer_fp).await
     }
 
     pub(crate) async fn expect_ack(
@@ -615,7 +606,16 @@ mod tests {
         assert_eq!(sanitize_rel_path("../etc/passwd"), None);
         assert_eq!(sanitize_rel_path("a/../../b"), None);
         assert_eq!(sanitize_rel_path("/abs/path.txt"), None);
-        assert_eq!(sanitize_rel_path("C:\\Windows\\system32"), None);
+        assert_eq!(
+            sanitize_rel_path("C:\\Windows\\system32"),
+            Some(PathBuf::from("C_/Windows/system32"))
+        );
+        assert_eq!(
+            sanitize_rel_path("Re: Invoice.pdf"),
+            Some(PathBuf::from("Re_ Invoice.pdf"))
+        );
+        let marks = if cfg!(windows) { "a_b.txt" } else { "a?b.txt" };
+        assert_eq!(sanitize_rel_path("a?b.txt"), Some(PathBuf::from(marks)));
         assert_eq!(sanitize_rel_path("foo\0bar"), None);
         assert_eq!(sanitize_rel_path(""), None);
         assert_eq!(

@@ -74,7 +74,7 @@ async fn pair_response(state: &SharedState, accepted: bool, reason: Option<&str>
         accepted,
         name,
         os: OsKind::detect(),
-        port: state.advertised_port().await,
+        port: state.advertised_port,
         lan_ip: state.advertised_lan_ip(),
         tailscale_ip: ts.as_ref().and_then(|t| t.ip.clone()),
         magic_dns: ts.and_then(|t| t.magic_dns),
@@ -491,8 +491,11 @@ impl Connection {
                 }
             })
             .await;
+            let result = match result {
+                Ok(path) if backup => keep_one_copy(dest_dir, meta, path).await,
+                other => other,
+            };
             match result {
-                Ok(path) if backup => saved.push(keep_one_copy(dest_dir, meta, path).await),
                 Ok(path) => saved.push(path),
                 Err(err) => {
                     state.emit(NodeEvent::TransferUpdated(TransferProgress {
@@ -544,7 +547,7 @@ impl Connection {
             .clipboard_guard
             .lock()
             .await
-            .should_accept_remote(&got_sha, arrived);
+            .should_accept_remote(arrived);
         if !accept {
             self.send_ack(true, None).await?;
             return Ok(());
@@ -563,6 +566,8 @@ impl Connection {
             .record_remote_write(got_sha);
         match write_clipboard_async(payload).await {
             Ok(()) => {
+                self.state.clipboard_guard.lock().await.received_image =
+                    kind == ClipboardKind::ImagePng;
                 self.state.emit_activity(
                     &peer.name,
                     ActivityKind::ClipboardReceived,

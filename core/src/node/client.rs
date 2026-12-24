@@ -112,7 +112,7 @@ impl DroplineNode {
         let req = Envelope::PairRequest {
             name: cfg.device_name,
             os: OsKind::detect(),
-            port: self.inner.advertised_port().await,
+            port: self.inner.advertised_port,
             lan_ip: self.inner.advertised_lan_ip(),
             tailscale_ip: ts.as_ref().and_then(|t| t.ip.clone()),
             magic_dns: ts.and_then(|t| t.magic_dns),
@@ -419,7 +419,7 @@ impl DroplineNode {
         if bytes.len() > MAX_CLIPBOARD_BYTES {
             return Err("clipboard payload exceeds 16 MB".to_string());
         }
-        let (peer_name, mut tls, link) = self.connect_verified(peer_fp).await?;
+        let (peer_name, mut tls, link) = self.connect_paired(peer_fp).await?;
         let env = Envelope::ClipboardPush {
             kind: payload.kind(),
             size: bytes.len() as u64,
@@ -449,7 +449,7 @@ impl DroplineNode {
 
     pub async fn send_url(&self, peer_fp: &str, url: &str) -> Result<LinkKind, String> {
         let clean = validate_open_url(url)?;
-        let (peer_name, mut tls, link) = self.connect_verified(peer_fp).await?;
+        let (peer_name, mut tls, link) = self.connect_paired(peer_fp).await?;
         write_envelope(&mut tls, &Envelope::OpenUrl { url: clean.clone() }).await?;
         Self::expect_ack(&mut tls, "URL push").await?;
         self.inner.emit_activity(
@@ -467,7 +467,7 @@ impl DroplineNode {
         if clean.is_empty() {
             return Err("note is empty".to_string());
         }
-        let (peer_name, mut tls, link) = self.connect_verified(peer_fp).await?;
+        let (peer_name, mut tls, link) = self.connect_paired(peer_fp).await?;
         write_envelope(
             &mut tls,
             &Envelope::NotePush {
