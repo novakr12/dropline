@@ -1,5 +1,6 @@
 mod background;
 mod client;
+mod progress;
 mod server;
 #[cfg(test)]
 mod transfer_tests;
@@ -27,6 +28,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, oneshot, watch};
 use tokio_rustls::client::TlsStream;
 
+const STOP_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_INBOUND_CONNECTIONS: usize = 32;
 
@@ -315,7 +317,7 @@ impl DroplineNode {
         config_dir: PathBuf,
         bind_override: Option<SocketAddr>,
         enable_discovery: bool,
-        enable_clipboard_watch: bool,
+        run_in_background: bool,
     ) -> Result<Self, String> {
         std::fs::create_dir_all(&config_dir).map_err(|e| format!("create config dir: {e}"))?;
         let identity = load_or_create_identity(&config_dir)?;
@@ -384,12 +386,17 @@ impl DroplineNode {
             });
         }
 
-        if enable_clipboard_watch {
+        if run_in_background {
             let state = inner.clone();
-            let stop = shutdown_rx;
+            let stop = shutdown_rx.clone();
             tokio::spawn(async move {
                 background::run_clipboard_watcher(state, stop).await;
             });
+        }
+
+        if run_in_background {
+            let state = inner.clone();
+            tokio::spawn(progress::run_progress_notes(state, shutdown_rx));
         }
 
         Ok(Self { inner })
@@ -547,6 +554,11 @@ impl DroplineNode {
 
     pub fn shutdown(&self) {
         let _ = self.inner.shutdown_tx.send(true);
+    }
+
+    pub async fn stop(&self) {
+        self.shutdown();
+        let _ = tokio::time::timeout(STOP_TIMEOUT, self.inner.shutdown_tx.closed()).await;
     }
 }
 

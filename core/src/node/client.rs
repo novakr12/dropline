@@ -244,6 +244,7 @@ impl DroplineNode {
                     finished: true,
                     error: Some(err.clone()),
                     saved: Vec::new(),
+                    backup: false,
                 }));
         }
         res
@@ -268,6 +269,7 @@ impl DroplineNode {
             finished: false,
             error: None,
             saved: Vec::new(),
+            backup: false,
         };
         self.inner
             .emit(NodeEvent::TransferUpdated(progress.clone()));

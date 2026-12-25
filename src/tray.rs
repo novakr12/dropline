@@ -96,6 +96,13 @@ pub async fn start(tx: UnboundedSender<TrayEvent>) {
 }
 
 #[cfg(target_os = "windows")]
+const HIGHEST_TRAY_ICON_ID: u32 = 4;
+
+#[cfg(target_os = "windows")]
+static TRAY_WINDOW: std::sync::atomic::AtomicPtr<core::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+#[cfg(target_os = "windows")]
 static TRAY_THREAD_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[cfg(target_os = "windows")]
@@ -123,9 +130,11 @@ pub async fn start(tx: UnboundedSender<TrayEvent>) {
         {
             builder = builder.with_icon(icon);
         }
-        let Ok(_tray) = builder.build() else {
+        let Ok(tray) = builder.build() else {
             return;
         };
+        TRAY_WINDOW.store(tray.window_handle(), Ordering::Release);
+        dropline_core::notify::set_tray(show_note);
 
         let menu_tx = tx.clone();
         MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |event: MenuEvent| {
@@ -159,6 +168,53 @@ pub async fn start(tx: UnboundedSender<TrayEvent>) {
 }
 
 #[cfg(target_os = "windows")]
+fn show_note(note: dropline_core::notify::TrayNote) {
+    use dropline_core::notify::TrayNote;
+    use windows_sys::Win32::UI::Shell::{
+        NIF_INFO, NIF_SHOWTIP, NIF_TIP, NIIF_RESPECT_QUIET_TIME, NIM_MODIFY, NOTIFYICONDATAW,
+        Shell_NotifyIconW,
+    };
+
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: TRAY_WINDOW.load(Ordering::Acquire),
+        ..unsafe { core::mem::zeroed() }
+    };
+    match note {
+        TrayNote::Message { title, body } => {
+            data.uFlags = NIF_INFO;
+            data.dwInfoFlags = NIIF_RESPECT_QUIET_TIME;
+            copy_text(&mut data.szInfoTitle, title);
+            copy_text(&mut data.szInfo, if body.is_empty() { " " } else { body });
+        }
+        TrayNote::Progress(text) => {
+            data.uFlags = NIF_TIP | NIF_SHOWTIP;
+            copy_text(&mut data.szTip, text);
+        }
+    }
+    for id in 1..=HIGHEST_TRAY_ICON_ID {
+        data.uID = id;
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0 {
+            break;
+        }
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn copy_text(target: &mut [u16], text: &str) {
+    let mut used = 0;
+    for letter in text.chars() {
+        let end = used + letter.len_utf16();
+        if end >= target.len() {
+            break;
+        }
+        letter.encode_utf16(&mut target[used..end]);
+        used = end;
+    }
+    target[used..].fill(0);
+}
+
+#[cfg(target_os = "windows")]
 pub fn shutdown() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
 
@@ -175,3 +231,17 @@ pub async fn start(_tx: UnboundedSender<TrayEvent>) {}
 
 #[cfg(not(target_os = "windows"))]
 pub fn shutdown() {}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_text;
+
+    #[test]
+    fn long_tray_texts_are_cut_between_letters() {
+        let mut target = [7u16; 6];
+        copy_text(&mut target, "ab");
+        assert_eq!(target, [97, 98, 0, 0, 0, 0]);
+        copy_text(&mut target, "abcd\u{1F600}");
+        assert_eq!(target, [97, 98, 99, 100, 0, 0]);
+    }
+}

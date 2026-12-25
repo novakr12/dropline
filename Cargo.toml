@@ -4,7 +4,7 @@ exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.13"
+version = "0.1.14"
 edition = "2024"
 license = "AGPL-3.0-or-later"
 repository = "https://github.com/novakr12/dropline"
@@ -41,6 +41,7 @@ tray-icon = { version = "0.27", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_System_Console",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

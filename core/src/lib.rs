@@ -5,6 +5,7 @@ pub mod identity;
 pub mod node;
 pub mod notify;
 pub mod own_folder;
+mod progress_note;
 pub mod protocol;
 pub mod tls;
 pub mod updates;
@@ -166,6 +167,7 @@ pub struct TransferProgress {
     pub finished: bool,
     pub error: Option<String>,
     pub saved: Vec<PathBuf>,
+    pub backup: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -123,7 +123,7 @@ fn run_desktop(
         return Ok(());
     };
     let result = app::run_gui(node.clone(), cfg, hidden);
-    node.shutdown();
+    rt.block_on(node.stop());
     result.map_err(|e| format!("GUI exited: {e}"))
 }
 
@@ -182,7 +182,7 @@ async fn run_daemon(config_dir: PathBuf) -> Result<(), String> {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {
                 println!("Shutting down…");
-                node.shutdown();
+                node.stop().await;
                 break;
             }
             ev = rx.recv() => {

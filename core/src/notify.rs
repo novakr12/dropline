@@ -37,8 +37,27 @@ pub fn send_notification(title: &str, body: &str) {
             .spawn();
     }
     #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (title, body);
+    tell_tray(TrayNote::Message { title, body });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub enum TrayNote<'a> {
+    Message { title: &'a str, body: &'a str },
+    Progress(&'a str),
+}
+
+#[cfg(not(target_os = "linux"))]
+static TRAY: std::sync::OnceLock<fn(TrayNote)> = std::sync::OnceLock::new();
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_tray(show: fn(TrayNote)) {
+    let _ = TRAY.set(show);
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn tell_tray(note: TrayNote) {
+    if let Some(show) = TRAY.get() {
+        show(note);
     }
 }
 

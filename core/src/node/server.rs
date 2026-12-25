@@ -404,6 +404,7 @@ impl Connection {
             finished: false,
             error: None,
             saved: Vec::new(),
+            backup,
         };
         let saved = match self
             .receive_files(&files, dest_dir, backup, &progress)
