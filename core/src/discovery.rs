@@ -65,7 +65,8 @@ fn trim_dns_dot(raw: Option<String>) -> Option<String> {
 }
 
 pub async fn query_tailscale_status() -> Option<(TailscaleSelf, Vec<TailscalePeer>)> {
-    let mut cmd = tokio::process::Command::new("tailscale");
+    let mut cmd =
+        tokio::process::Command::new(crate::own_folder::installed_program("tailscale").ok()?);
     cmd.args(["status", "--json"])
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

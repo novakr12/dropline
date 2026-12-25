@@ -4,6 +4,7 @@ pub mod discovery;
 pub mod identity;
 pub mod node;
 pub mod notify;
+pub mod own_folder;
 pub mod protocol;
 pub mod tls;
 pub mod updates;
@@ -164,6 +165,7 @@ pub struct TransferProgress {
     pub bytes_total: u64,
     pub finished: bool,
     pub error: Option<String>,
+    pub saved: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,7 +206,7 @@ pub struct ActivityItem {
     pub kind: ActivityKind,
     pub summary: String,
     pub detail: String,
-    pub path: Option<PathBuf>,
+    pub paths: Vec<PathBuf>,
 }
 
 pub fn default_hostname() -> String {

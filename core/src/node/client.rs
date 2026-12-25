@@ -209,7 +209,7 @@ impl DroplineNode {
             ActivityKind::Paired,
             format!("Paired via {}", link.label()),
             format!("SAS {code}"),
-            None,
+            Vec::new(),
         );
         self.inner
             .emit(NodeEvent::PeersUpdated(self.inner.merged_peers().await));
@@ -243,6 +243,7 @@ impl DroplineNode {
                     bytes_total: 0,
                     finished: true,
                     error: Some(err.clone()),
+                    saved: Vec::new(),
                 }));
         }
         res
@@ -266,6 +267,7 @@ impl DroplineNode {
             bytes_total: 0,
             finished: false,
             error: None,
+            saved: Vec::new(),
         };
         self.inner
             .emit(NodeEvent::TransferUpdated(progress.clone()));
@@ -405,7 +407,7 @@ impl DroplineNode {
             ActivityKind::FileSent,
             summary,
             format!("{} via {}", format_bytes(total_bytes), link.label()),
-            paths.first().cloned(),
+            paths,
         );
         Ok(saved_paths)
     }
@@ -442,7 +444,7 @@ impl DroplineNode {
             ActivityKind::ClipboardSent,
             payload.preview(),
             format!("via {}", link.label()),
-            None,
+            Vec::new(),
         );
         Ok(link)
     }
@@ -457,7 +459,7 @@ impl DroplineNode {
             ActivityKind::UrlSent,
             clean,
             format!("via {}", link.label()),
-            None,
+            Vec::new(),
         );
         Ok(link)
     }
@@ -481,7 +483,7 @@ impl DroplineNode {
             ActivityKind::NoteSent,
             clean,
             format!("via {}", link.label()),
-            None,
+            Vec::new(),
         );
         Ok(link)
     }

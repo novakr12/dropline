@@ -114,7 +114,7 @@ impl SharedState {
         kind: ActivityKind,
         summary: String,
         detail: String,
-        path: Option<PathBuf>,
+        paths: Vec<PathBuf>,
     ) {
         let item = ActivityItem {
             id: self.next_uid(),
@@ -123,7 +123,7 @@ impl SharedState {
             kind,
             summary,
             detail,
-            path,
+            paths,
         };
         self.emit(NodeEvent::ActivityAdded(item));
     }

@@ -14,7 +14,7 @@ use dropline_core::node::{
     DroplineNode, NodeEvent, PairProgress, PairStage, PendingKind, PendingRequest,
 };
 use dropline_core::notify::{
-    open_path_in_file_manager, open_url_safely, send_notification, validate_open_url,
+    open_file, open_folder_of, open_url_safely, send_notification, validate_open_url,
 };
 use dropline_core::updates::{self, UpdateCheck};
 use dropline_core::{ActivityItem, DiscoveredPeer, TransferProgress, detect_local_ipv4};
@@ -79,7 +79,8 @@ pub enum Message {
     DismissTransfer,
     CopyPairingUri,
     CopyText(String),
-    OpenPath(PathBuf),
+    OpenFile(PathBuf),
+    OpenFolder(PathBuf),
     DismissToast,
     ActionDone(Result<String, String>),
     QuickSent {
@@ -406,7 +407,8 @@ impl DroplineApp {
                 }),
                 |r| Message::ActionDone(r.unwrap_or_else(|e| Err(e.to_string()))),
             ),
-            Message::OpenPath(path) => self.on_open_path(path),
+            Message::OpenFile(path) => self.on_open_file(path),
+            Message::OpenFolder(path) => self.on_open_folder(path),
             Message::DismissToast => {
                 self.toast = None;
                 Task::none()

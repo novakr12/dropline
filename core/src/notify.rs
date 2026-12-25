@@ -1,4 +1,9 @@
-use std::path::Path;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+const NOTIFICATION_LIFETIME: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+#[cfg(target_os = "windows")]
+const SCRIPT_TYPES: [&str; 8] = ["jar", "pl", "ps1", "py", "pyw", "pyz", "rb", "sh"];
 
 pub fn validate_open_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -37,104 +42,156 @@ pub fn send_notification(title: &str, body: &str) {
     }
 }
 
-pub fn open_url_safely(raw: &str) -> Result<(), String> {
-    let url = validate_open_url(raw)?;
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(&url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("xdg-open: {e}"))?;
-        Ok(())
+#[cfg(not(target_os = "linux"))]
+pub async fn send_file_notification(title: &str, body: &str, _paths: &[PathBuf]) {
+    send_notification(title, body);
+}
+
+#[cfg(target_os = "linux")]
+pub async fn send_file_notification(title: &str, body: &str, paths: &[PathBuf]) {
+    let Some(first) = paths.first() else {
+        return;
+    };
+    let mut command = tokio::process::Command::new("notify-send");
+    command.args(["-a", "Dropline"]);
+    if paths.len() == 1 {
+        command.arg("--action=open=Open");
     }
-    #[cfg(target_os = "windows")]
-    {
-        #[link(name = "shell32")]
-        unsafe extern "system" {
-            fn ShellExecuteW(
-                hwnd: *mut std::ffi::c_void,
-                operation: *const u16,
-                file: *const u16,
-                parameters: *const u16,
-                directory: *const u16,
-                show_cmd: i32,
-            ) -> isize;
-        }
-        const SW_SHOWNORMAL: i32 = 1;
-        let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-        let code = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                wide.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        if code <= 32 {
-            return Err(format!("open url: ShellExecuteW failed with code {code}"));
-        }
-        Ok(())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(&url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("open: {e}"))?;
-        Ok(())
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    {
-        let _ = url;
-        Err("opening URLs is not supported on this platform".to_string())
+    command
+        .args(["--action=folder=Open Folder", "--", title, body])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let Ok(shown) = tokio::time::timeout(NOTIFICATION_LIFETIME, command.output()).await else {
+        return;
+    };
+    let choice = match shown {
+        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        _ => return send_notification(title, body),
+    };
+    let opened = match choice.as_str() {
+        "open" => open_file(first).map(drop),
+        "folder" => open_folder_of(first),
+        _ => Ok(()),
+    };
+    if let Err(reason) = opened {
+        send_notification("Dropline", &reason);
     }
 }
 
-pub fn open_path_in_file_manager(path: &Path) -> Result<(), String> {
-    #[cfg(target_os = "linux")]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("xdg-open: {e}"))?;
-        Ok(())
+pub fn open_url_safely(raw: &str) -> Result<(), String> {
+    launch(validate_open_url(raw)?.as_ref())
+}
+
+pub fn open_file(path: &Path) -> Result<&'static str, String> {
+    if !path.is_file() {
+        return Err("The file was moved or deleted".to_string());
     }
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new("explorer")
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("explorer: {e}"))?;
-        Ok(())
+    if may_run_code(path) {
+        open_folder_of(path)?;
+        return Ok("This file could run a program, so its folder was opened instead");
     }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("open: {e}"))?;
-        Ok(())
+    launch(path.as_os_str())?;
+    Ok("Opened file")
+}
+
+pub fn open_folder_of(path: &Path) -> Result<(), String> {
+    match path.parent() {
+        Some(folder) if folder.is_dir() => launch(folder.join("").as_os_str()),
+        _ => Err("The folder was moved or deleted".to_string()),
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
-    {
-        let _ = path;
-        Err("opening paths is not supported on this platform".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn wide(text: &OsStr) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    text.encode_wide().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(target_os = "windows")]
+fn may_run_code(path: &Path) -> bool {
+    #[link(name = "shlwapi")]
+    unsafe extern "system" {
+        fn AssocIsDangerous(extension: *const u16) -> i32;
+    }
+    let Some(extension) = plain_extension(path) else {
+        return true;
+    };
+    SCRIPT_TYPES.contains(&extension.as_str())
+        || unsafe { AssocIsDangerous(wide(format!(".{extension}").as_ref()).as_ptr()) != 0 }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn plain_extension(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let (_, extension) = name.trim_end_matches(['.', ' ']).rsplit_once('.')?;
+    let plain = !extension.is_empty() && extension.chars().all(|c| c.is_ascii_alphanumeric());
+    plain.then(|| extension.to_ascii_lowercase())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn may_run_code(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn launch(target: &OsStr) -> Result<(), String> {
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show_cmd: i32,
+        ) -> isize;
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+    let target = wide(target);
+    let code = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if code <= 32 {
+        return Err(format!("Windows could not open it (code {code})"));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn launch(target: &OsStr) -> Result<(), String> {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(program)
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(drop)
+        .map_err(|e| format!("{program}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hidden_program_names_are_not_mistaken_for_plain_files() {
+        let extension = |name: &str| plain_extension(&Path::new("/in").join(name));
+        assert_eq!(extension("photo.JPG").as_deref(), Some("jpg"));
+        assert_eq!(extension("a.pdf.exe. ").as_deref(), Some("exe"));
+        assert_eq!(extension(".bat").as_deref(), Some("bat"));
+        assert_eq!(extension("report"), None);
+        assert_eq!(extension("report.foo bar"), None);
     }
 }

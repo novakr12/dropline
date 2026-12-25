@@ -321,15 +321,17 @@ impl DroplineApp {
         )
     }
 
-    pub(super) fn on_open_path(&mut self, path: PathBuf) -> Task<Message> {
-        let target = if path.is_file() {
-            path.parent().map(PathBuf::from).unwrap_or(path)
-        } else {
-            path
-        };
+    pub(super) fn on_open_file(&mut self, path: PathBuf) -> Task<Message> {
+        Task::perform(
+            tokio::task::spawn_blocking(move || open_file(&path).map(ToString::to_string)),
+            |r| Message::ActionDone(r.unwrap_or_else(|e| Err(e.to_string()))),
+        )
+    }
+
+    pub(super) fn on_open_folder(&mut self, path: PathBuf) -> Task<Message> {
         Task::perform(
             tokio::task::spawn_blocking(move || {
-                open_path_in_file_manager(&target).map(|_| "Opened folder".to_string())
+                open_folder_of(&path).map(|_| "Opened folder".to_string())
             }),
             |r| Message::ActionDone(r.unwrap_or_else(|e| Err(e.to_string()))),
         )

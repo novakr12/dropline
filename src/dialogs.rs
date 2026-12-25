@@ -15,10 +15,11 @@ pub async fn pick_files_dialog() -> Vec<PathBuf> {
         tokio::task::spawn_blocking(|| {
             use std::os::windows::process::CommandExt;
             let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; if ($d.ShowDialog() -eq 'OK') { $d.FileNames }";
-            if let Ok(out) = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", script])
-                .creation_flags(dropline_core::CREATE_NO_WINDOW)
-                .output()
+            if let Ok(program) = dropline_core::own_folder::installed_program("powershell")
+                && let Ok(out) = std::process::Command::new(program)
+                    .args(["-NoProfile", "-Command", script])
+                    .creation_flags(dropline_core::CREATE_NO_WINDOW)
+                    .output()
                 && out.status.success()
             {
                 return String::from_utf8_lossy(&out.stdout)
@@ -75,7 +76,8 @@ pub async fn pick_folder_dialog(initial: PathBuf) -> Option<PathBuf> {
         tokio::task::spawn_blocking(|| {
             use std::os::windows::process::CommandExt;
             let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }";
-            let out = std::process::Command::new("powershell")
+            let program = dropline_core::own_folder::installed_program("powershell").ok()?;
+            let out = std::process::Command::new(program)
                 .args(["-NoProfile", "-Command", script])
                 .creation_flags(dropline_core::CREATE_NO_WINDOW)
                 .output()

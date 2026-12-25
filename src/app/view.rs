@@ -10,6 +10,7 @@ use iced::widget::{
 };
 use iced::window;
 use iced::{Alignment, ContentFit, Element, Length, Padding};
+use std::path::PathBuf;
 
 fn semibold() -> Font {
     Font {
@@ -52,6 +53,27 @@ fn folder_field<'a>(
     ]
     .spacing(3)
     .into()
+}
+
+fn open_buttons<'a>(paths: &[PathBuf], can_open: bool, palette: Palette) -> Element<'a, Message> {
+    let mut buttons = row![].spacing(6);
+    if can_open && paths.len() == 1 {
+        buttons = buttons.push(
+            button(text("Open").size(11))
+                .padding([3, 8])
+                .style(theme::subtle_button(palette))
+                .on_press(Message::OpenFile(paths[0].clone())),
+        );
+    }
+    if let Some(first) = paths.first() {
+        buttons = buttons.push(
+            button(text("Open Folder").size(11))
+                .padding([3, 8])
+                .style(theme::subtle_button(palette))
+                .on_press(Message::OpenFolder(first.clone())),
+        );
+    }
+    buttons.into()
 }
 
 fn rule<'a>(palette: Palette) -> Element<'a, Message> {
@@ -349,7 +371,7 @@ impl DroplineApp {
             row![
                 text(drop_text).size(13).color(palette.text),
                 Space::new().width(Length::Fill),
-                button(text("Pick Files").size(12))
+                button(text("Send Files").size(12))
                     .padding([6, 12])
                     .style(theme::primary_button(palette))
                     .on_press(Message::PickFiles),
@@ -546,6 +568,9 @@ impl DroplineApp {
             .align_y(Alignment::Center);
 
             if prog.finished {
+                if !prog.saved.is_empty() {
+                    header_row = header_row.push(open_buttons(&prog.saved, true, palette));
+                }
                 header_row = header_row.push(
                     button(text("×").size(12))
                         .padding([1, 6])
@@ -627,13 +652,9 @@ impl DroplineApp {
                         .on_press(Message::CopyText(item.summary.clone())),
                 );
             }
-            if let Some(ref p) = item.path {
-                actions = actions.push(
-                    button(text("Open Folder").size(11))
-                        .padding([3, 8])
-                        .style(theme::subtle_button(palette))
-                        .on_press(Message::OpenPath(p.clone())),
-                );
+            if !item.paths.is_empty() {
+                let can_open = item.kind == ActivityKind::FileReceived;
+                actions = actions.push(open_buttons(&item.paths, can_open, palette));
             }
 
             list = list.push(

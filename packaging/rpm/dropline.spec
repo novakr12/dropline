@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.12
+Version:        0.1.13
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -77,6 +77,10 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Fri Dec 25 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.13-1
+- Open a received file or its folder from the notification, the finished transfer or the Activity tab
+- On Windows, never save received files into Dropline's own folder
+
 * Thu Dec 24 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.12-1
 - Backed up photos are confirmed only once they are safely on disk
 - On GNOME, clipboard sync no longer takes the keyboard focus

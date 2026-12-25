@@ -1,6 +1,6 @@
 use crate::{
     CHUNK_SIZE, MAX_ENVELOPE_BYTES, MAX_TRUSTED_ENVELOPE_BYTES, OsKind, bytes_to_hex,
-    dest_candidates, sanitize_rel_path, unique_dest_path,
+    dest_candidates, own_folder::is_in_own_folder, sanitize_rel_path, unique_dest_path,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -253,6 +253,13 @@ where
     tokio::fs::create_dir_all(download_dir)
         .await
         .map_err(|e| format!("create download dir: {e}"))?;
+
+    if is_in_own_folder(&download_dir.join(&rel)) {
+        return Err(
+            "Dropline can't save files into its own folder, choose another download folder"
+                .to_string(),
+        );
+    }
 
     let part_path = download_dir.join(format!(".dropline-{part_id}-{index}.part"));
 

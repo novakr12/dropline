@@ -869,3 +869,58 @@ async fn photo_that_cannot_be_synced_to_disk_is_removed_and_reported() {
     assert_eq!(names_in(&dir), [""; 0]);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn received_files_are_offered_for_opening() {
+    let (sender, receiver) = paired("open").await;
+    let mut events = receiver.node.subscribe();
+    let single = sender.file("out", "report.txt", b"report");
+
+    sender
+        .node
+        .send_files(&receiver.fp(), vec![single])
+        .await
+        .unwrap();
+
+    let (saved, item) = tokio::time::timeout(WAIT, async {
+        let (mut saved, mut item): (Option<Vec<PathBuf>>, Option<ActivityItem>) = (None, None);
+        while saved.is_none() || item.is_none() {
+            match events.recv().await.unwrap() {
+                NodeEvent::TransferUpdated(progress) if progress.finished => {
+                    saved = Some(progress.saved);
+                }
+                NodeEvent::ActivityAdded(entry) if entry.kind == ActivityKind::FileReceived => {
+                    item = Some(entry);
+                }
+                _ => {}
+            }
+        }
+        (saved.unwrap(), item.unwrap())
+    })
+    .await
+    .expect("receiver never reported the finished transfer");
+
+    assert_eq!(saved.len(), 1);
+    assert!(saved[0].is_file());
+    assert_eq!(item.paths, saved);
+
+    let two = vec![
+        sender.file("out", "a.txt", b"a"),
+        sender.file("out", "b.txt", b"b"),
+    ];
+    sender.node.send_files(&receiver.fp(), two).await.unwrap();
+
+    let paths = tokio::time::timeout(WAIT, async {
+        loop {
+            if let NodeEvent::ActivityAdded(entry) = events.recv().await.unwrap()
+                && entry.kind == ActivityKind::FileReceived
+            {
+                return entry.paths;
+            }
+        }
+    })
+    .await
+    .expect("receiver never reported the second transfer");
+
+    assert_eq!(paths.len(), 2);
+}

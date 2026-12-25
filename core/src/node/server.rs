@@ -2,7 +2,9 @@ use super::{NodeEvent, PendingKind, PendingRequest, SharedState};
 use crate::clipboard::{ClipboardPayload, write_clipboard_async};
 use crate::config::{Config, TrustedPeer};
 use crate::identity::{pair_commitment, random_nonce, sas_code};
-use crate::notify::{open_url_safely, send_notification, validate_open_url};
+use crate::notify::{
+    open_url_safely, send_file_notification, send_notification, validate_open_url,
+};
 use crate::protocol::{
     ClipboardKind, Envelope, FileMeta, keep_one_copy, read_envelope, read_envelope_up_to,
     recv_file_stream, remove_abandoned_parts, write_envelope,
@@ -309,7 +311,7 @@ impl Connection {
                 ActivityKind::Paired,
                 "Paired".to_string(),
                 format!("SAS {code}"),
-                None,
+                Vec::new(),
             );
             if cfg.notifications {
                 send_notification("Dropline", &format!("Paired with {name}"));
@@ -401,6 +403,7 @@ impl Connection {
             bytes_total: total_bytes,
             finished: false,
             error: None,
+            saved: Vec::new(),
         };
         let saved = match self
             .receive_files(&files, dest_dir, backup, &progress)
@@ -438,6 +441,7 @@ impl Connection {
                 files_done: files.len(),
                 bytes_done: files.iter().map(|f| f.size).sum(),
                 finished: true,
+                saved: if backup { Vec::new() } else { saved.clone() },
                 ..progress
             }));
 
@@ -453,10 +457,12 @@ impl Connection {
             ActivityKind::FileReceived,
             summary.clone(),
             format_bytes(total_bytes),
-            saved.first().cloned(),
+            saved.clone(),
         );
         if cfg.notifications {
-            send_notification(&format!("From {peer_name}"), &summary);
+            tokio::spawn(async move {
+                send_file_notification(&format!("From {peer_name}"), &summary, &saved).await;
+            });
         }
         Ok(())
     }
@@ -573,7 +579,7 @@ impl Connection {
                     ActivityKind::ClipboardReceived,
                     preview,
                     "synced".to_string(),
-                    None,
+                    Vec::new(),
                 );
                 self.send_ack(true, None).await?;
             }
@@ -600,7 +606,7 @@ impl Connection {
                     ActivityKind::UrlReceived,
                     clean.clone(),
                     "opened".to_string(),
-                    None,
+                    Vec::new(),
                 );
                 if cfg.notifications {
                     send_notification(&format!("Link from {}", peer.name), &clean);
@@ -625,7 +631,7 @@ impl Connection {
             ActivityKind::NoteReceived,
             clean.clone(),
             "note".to_string(),
-            None,
+            Vec::new(),
         );
         if cfg.notifications {
             send_notification(&format!("Note from {}", peer.name), &clean);
