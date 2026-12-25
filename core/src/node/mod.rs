@@ -414,6 +414,10 @@ impl DroplineNode {
         &self.inner.identity
     }
 
+    pub fn config_dir(&self) -> &Path {
+        &self.inner.config_dir
+    }
+
     pub async fn config(&self) -> Config {
         self.inner.config.read().await.clone()
     }

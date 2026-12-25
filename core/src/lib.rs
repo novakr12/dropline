@@ -164,10 +164,55 @@ pub struct TransferProgress {
     pub files_total: usize,
     pub bytes_done: u64,
     pub bytes_total: u64,
+    pub file_bytes_done: u64,
+    pub file_bytes_total: u64,
     pub finished: bool,
     pub error: Option<String>,
     pub saved: Vec<PathBuf>,
     pub backup: bool,
+}
+
+impl TransferProgress {
+    pub fn is_over(&self) -> bool {
+        self.finished
+            && (self.error.is_some() || !self.backup || self.files_done >= self.files_total)
+    }
+
+    pub fn fraction(&self) -> f32 {
+        if self.is_over() && self.error.is_none() {
+            1.0
+        } else if self.backup {
+            let current = if self.finished {
+                0.0
+            } else {
+                self.file_fraction()
+            };
+            (self.files_done as f32 + current) / self.files_total.max(1) as f32
+        } else {
+            share(self.bytes_done, self.bytes_total)
+        }
+    }
+
+    pub fn file_label(&self) -> String {
+        let name = self.current_file.rsplit('/').next().unwrap_or_default();
+        if self.files_total > 1 {
+            format!("({}/{}) {name}", self.files_done + 1, self.files_total)
+        } else {
+            name.to_string()
+        }
+    }
+
+    pub fn file_fraction(&self) -> f32 {
+        share(self.file_bytes_done, self.file_bytes_total)
+    }
+}
+
+fn share(done: u64, total: u64) -> f32 {
+    if total == 0 {
+        0.0
+    } else {
+        (done as f32 / total as f32).min(1.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

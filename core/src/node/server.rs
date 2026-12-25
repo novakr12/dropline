@@ -6,7 +6,7 @@ use crate::notify::{
     open_url_safely, send_file_notification, send_notification, validate_open_url,
 };
 use crate::protocol::{
-    ClipboardKind, Envelope, FileMeta, keep_one_copy, read_envelope, read_envelope_up_to,
+    Batch, ClipboardKind, Envelope, FileMeta, keep_one_copy, read_envelope, read_envelope_up_to,
     recv_file_stream, remove_abandoned_parts, write_envelope,
 };
 use crate::tls::peer_cert_fingerprint;
@@ -133,8 +133,10 @@ async fn handle_connection(
             files,
             total_bytes,
             backup,
+            batch,
         } => {
-            conn.on_file_offer(transfer_id, files, total_bytes, backup)
+            let batch = batch.filter(|b| backup && (1..=b.total).contains(&b.number));
+            conn.on_file_offer(transfer_id, files, total_bytes, backup, batch)
                 .await
         }
         Envelope::ClipboardPush { kind, size, sha256 } => {
@@ -345,6 +347,7 @@ impl Connection {
         mut files: Vec<FileMeta>,
         total_bytes: u64,
         backup: bool,
+        batch: Option<Batch>,
     ) -> Result<(), String> {
         let cfg = self.state.config.read().await.clone();
         let peer_name = match &self.trusted {
@@ -397,10 +400,12 @@ impl Connection {
             peer_name: peer_name.clone(),
             direction: TransferDirection::Receive,
             current_file: String::new(),
-            files_done: 0,
-            files_total: files.len(),
+            files_done: batch.map_or(0, |b| b.number - 1),
+            files_total: batch.map_or(files.len(), |b| b.total),
             bytes_done: 0,
             bytes_total: total_bytes,
+            file_bytes_done: 0,
+            file_bytes_total: 0,
             finished: false,
             error: None,
             saved: Vec::new(),
@@ -439,7 +444,7 @@ impl Connection {
 
         self.state
             .emit(NodeEvent::TransferUpdated(TransferProgress {
-                files_done: files.len(),
+                files_done: progress.files_done + files.len(),
                 bytes_done: files.iter().map(|f| f.size).sum(),
                 finished: true,
                 saved: if backup { Vec::new() } else { saved.clone() },
@@ -479,10 +484,10 @@ impl Connection {
         let part_id = format!("{}-{}", std::process::id(), self.state.next_uid());
         let mut saved = Vec::with_capacity(files.len());
         let mut bytes_done = 0u64;
+        let mut last_emit = std::time::Instant::now();
         for (idx, meta) in files.iter().enumerate() {
             let state = &self.state;
             let mut received = bytes_done;
-            let mut last_emit = std::time::Instant::now();
             let result = recv_file_stream(&mut self.tls, dest_dir, &part_id, idx, meta, |chunk| {
                 received += chunk;
                 if last_emit.elapsed() >= Duration::from_millis(80)
@@ -490,8 +495,10 @@ impl Connection {
                 {
                     state.emit(NodeEvent::TransferUpdated(TransferProgress {
                         current_file: meta.rel_path.clone(),
-                        files_done: idx,
+                        files_done: progress.files_done + idx,
                         bytes_done: received,
+                        file_bytes_done: received - bytes_done,
+                        file_bytes_total: meta.size,
                         ..progress.clone()
                     }));
                     last_emit = std::time::Instant::now();
@@ -507,7 +514,7 @@ impl Connection {
                 Err(err) => {
                     state.emit(NodeEvent::TransferUpdated(TransferProgress {
                         current_file: meta.rel_path.clone(),
-                        files_done: idx,
+                        files_done: progress.files_done + idx,
                         bytes_done,
                         finished: true,
                         error: Some(err.clone()),

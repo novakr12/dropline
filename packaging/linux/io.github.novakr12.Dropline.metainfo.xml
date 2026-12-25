@@ -26,6 +26,14 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.15" date="2026-12-25">
+      <description>
+        <ul>
+          <li>When several files or photos are on the way, one progress bar shows the whole job and a second one shows the current file.</li>
+          <li>On Windows, a small label next to the version tells you when a new version is out.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.14" date="2026-12-25">
       <description>
         <ul>

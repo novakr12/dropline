@@ -241,6 +241,8 @@ impl DroplineNode {
                     files_total,
                     bytes_done: 0,
                     bytes_total: 0,
+                    file_bytes_done: 0,
+                    file_bytes_total: 0,
                     finished: true,
                     error: Some(err.clone()),
                     saved: Vec::new(),
@@ -266,6 +268,8 @@ impl DroplineNode {
             files_total: paths.len(),
             bytes_done: 0,
             bytes_total: 0,
+            file_bytes_done: 0,
+            file_bytes_total: 0,
             finished: false,
             error: None,
             saved: Vec::new(),
@@ -302,6 +306,7 @@ impl DroplineNode {
             files: entries.iter().map(|(_, m)| m.clone()).collect(),
             total_bytes,
             backup: false,
+            batch: None,
         };
         let offer_bytes = serde_json::to_vec(&offer).map_or(0, |v| v.len());
         if offer_bytes > crate::MAX_TRUSTED_ENVELOPE_BYTES {
@@ -341,9 +346,9 @@ impl DroplineNode {
         let (mut reader, mut writer) = tokio::io::split(tls);
         let sending = async {
             let mut bytes_done = 0u64;
+            let mut last_emit = std::time::Instant::now();
             for (idx, (path, meta)) in entries.iter().enumerate() {
                 let mut sent = bytes_done;
-                let mut last_emit = std::time::Instant::now();
                 send_file_stream(&mut writer, path, meta.size, |chunk| {
                     sent += chunk;
                     if last_emit.elapsed() >= Duration::from_millis(80) || sent == total_bytes {
@@ -352,6 +357,8 @@ impl DroplineNode {
                                 current_file: meta.rel_path.clone(),
                                 files_done: idx,
                                 bytes_done: sent,
+                                file_bytes_done: sent - bytes_done,
+                                file_bytes_total: meta.size,
                                 ..progress.clone()
                             }));
                         last_emit = std::time::Instant::now();

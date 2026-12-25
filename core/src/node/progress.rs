@@ -27,9 +27,37 @@ struct Job {
     body: String,
     percent: Option<u8>,
     file: String,
-    backed_up: Option<usize>,
+    backup: Option<Backup>,
     note: Option<u32>,
     dismissed: bool,
+}
+
+struct Backup {
+    saved: usize,
+    last: TransferProgress,
+}
+
+impl Backup {
+    fn stopped(self) -> Option<TransferProgress> {
+        let TransferProgress {
+            files_done,
+            files_total,
+            ..
+        } = self.last;
+        (!self.last.is_over()).then(|| TransferProgress {
+            finished: true,
+            error: Some(format!(
+                "stopped after {files_done} of {files_total} photos"
+            )),
+            ..self.last
+        })
+    }
+}
+
+struct EndedBackup {
+    note: Option<u32>,
+    outcome: Option<Outcome>,
+    stopped: Option<TransferProgress>,
 }
 
 #[derive(Default)]
@@ -47,6 +75,9 @@ impl Jobs {
         } else {
             progress.transfer_id.clone()
         };
+        if progress.backup && progress.error.is_some() && !self.0.contains_key(&key) {
+            return (None, None);
+        }
         let job = self.0.entry(key.clone()).or_insert_with(|| Job {
             started: now,
             last_seen: now,
@@ -60,7 +91,10 @@ impl Jobs {
             body: String::new(),
             percent: None,
             file: String::new(),
-            backed_up: progress.backup.then_some(0),
+            backup: progress.backup.then(|| Backup {
+                saved: 0,
+                last: progress.clone(),
+            }),
             note: None,
             dismissed: false,
         });
@@ -69,9 +103,15 @@ impl Jobs {
         if progress.bytes_total > 0 && !progress.current_file.is_empty() {
             job.file = progress.current_file.clone();
         }
-        if let Some(count) = &mut job.backed_up {
-            *count += usize::from(progress.finished && progress.error.is_none());
-            job.body = format!("{count} saved so far");
+        if progress.backup && progress.files_total > 1 {
+            job.describe(&progress);
+        }
+        if let Some(backup) = &mut job.backup {
+            backup.saved += usize::from(progress.finished && progress.error.is_none());
+            if progress.files_total <= 1 {
+                job.body = format!("{} saved so far", backup.saved);
+            }
+            backup.last = progress;
             return (None, None);
         }
         if !progress.finished {
@@ -84,31 +124,25 @@ impl Jobs {
         (note, outcome)
     }
 
-    fn finished_backups(&mut self, now: Instant) -> Vec<(Option<u32>, Option<Outcome>)> {
-        let mut ended = Vec::new();
-        self.0.retain(|_, job| {
-            let Some(count) = job.backed_up else {
-                return true;
-            };
-            let limit = if job.receiving {
-                BACKUP_STALLED
-            } else {
-                BACKUP_IDLE
-            };
-            if now.duration_since(job.last_seen) < limit {
-                return true;
-            }
-            let outcome = (count > 0).then(|| Outcome {
-                title: format!("Photo backup from {}", job.peer_name),
-                body: match count {
-                    1 => "1 photo or video saved".to_string(),
-                    _ => format!("{count} photos and videos saved"),
-                },
-            });
-            ended.push((job.note, outcome));
-            false
-        });
-        ended
+    fn finished_backups(&mut self, now: Instant) -> Vec<EndedBackup> {
+        self.0
+            .extract_if(|_, job| job.backup_ended(now))
+            .filter_map(|(_, job)| {
+                let backup = job.backup?;
+                let outcome = (backup.saved > 0).then(|| Outcome {
+                    title: format!("Photo backup from {}", job.peer_name),
+                    body: match backup.saved {
+                        1 => "1 photo or video saved".to_string(),
+                        count => format!("{count} photos and videos saved"),
+                    },
+                });
+                Some(EndedBackup {
+                    note: job.note,
+                    outcome,
+                    stopped: backup.stopped(),
+                })
+            })
+            .collect()
     }
 
     fn visible(&mut self, now: Instant) -> impl Iterator<Item = &mut Job> {
@@ -126,23 +160,34 @@ impl Jobs {
 }
 
 impl Job {
+    fn backup_ended(&self, now: Instant) -> bool {
+        let Some(backup) = &self.backup else {
+            return false;
+        };
+        let limit = if self.receiving {
+            BACKUP_STALLED
+        } else if backup.last.files_total > 1
+            && backup.last.is_over()
+            && backup.last.error.is_none()
+        {
+            Duration::ZERO
+        } else {
+            BACKUP_IDLE
+        };
+        now.duration_since(self.last_seen) >= limit
+    }
+
     fn describe(&mut self, progress: &TransferProgress) {
+        if progress.finished {
+            return;
+        }
         if progress.bytes_total == 0 {
             self.body.clone_from(&progress.current_file);
             return;
         }
-        let percent = (progress.bytes_done.min(progress.bytes_total) as u128 * 100
-            / progress.bytes_total as u128) as u8;
+        let percent = (progress.fraction() * 100.0) as u8;
         self.percent = Some(percent);
-        self.body = format!("{} · {percent}%", progress.current_file);
-        if progress.files_total > 1 {
-            self.body = format!(
-                "{} of {} · {}",
-                progress.files_done + 1,
-                progress.files_total,
-                self.body
-            );
-        }
+        self.body = format!("{} · {percent}%", progress.file_label());
     }
 
     fn outcome(&self, progress: &TransferProgress) -> Option<Outcome> {
@@ -178,33 +223,36 @@ pub(crate) async fn run_progress_notes(state: Arc<SharedState>, mut stop: watch:
 
     loop {
         tokio::select! {
-                    () = async { drop(stop.wait_for(|stopped| *stopped).await) } => break,
-                    event = events.recv() => match event {
-                        Ok(NodeEvent::TransferUpdated(progress)) => {
-                            let (note, outcome) = jobs.update(Instant::now(), progress);
-                            finish(&state, &notes, note, outcome).await;
-                        }
-                        Ok(_) => {}
-                        Err(RecvError::Lagged(_)) => close_all(&notes, &mut jobs).await,
-                        Err(RecvError::Closed) => break,
-                    },
-                    note = notes.dismissed() => jobs.dismiss(note),
-                    _ = refresh.tick(), if !jobs.0.is_empty() => {
-                        let now = Instant::now();
-                        for (note, outcome) in jobs.finished_backups(now) {
-                            finish(&state, &notes, note, outcome).await;
-                        }
-                        if state.config.read().await.notifications {
-                            for job in jobs.visible(now) {
-                                let shown = notes.show(job.note, &job.title, &job.body, job.percent).await;
-        job.note = shown.or(job.note);
-        job.dismissed = job.note.is_none();
-                            }
-                        } else {
-                            close_notes(&notes, &mut jobs).await;
-                        }
+            () = async { drop(stop.wait_for(|stopped| *stopped).await) } => break,
+            event = events.recv() => match event {
+                Ok(NodeEvent::TransferUpdated(progress)) => {
+                    let (note, outcome) = jobs.update(Instant::now(), progress);
+                    finish(&state, &notes, note, outcome).await;
+                }
+                Ok(_) => {}
+                Err(RecvError::Lagged(_)) => close_all(&notes, &mut jobs).await,
+                Err(RecvError::Closed) => break,
+            },
+            note = notes.dismissed() => jobs.dismiss(note),
+            _ = refresh.tick(), if !jobs.0.is_empty() => {
+                let now = Instant::now();
+                for ended in jobs.finished_backups(now) {
+                    finish(&state, &notes, ended.note, ended.outcome).await;
+                    if let Some(stopped) = ended.stopped {
+                        state.emit(NodeEvent::TransferUpdated(stopped));
                     }
                 }
+                if state.config.read().await.notifications {
+                    for job in jobs.visible(now) {
+                        let shown = notes.show(job.note, &job.title, &job.body, job.percent).await;
+                        job.note = shown.or(job.note);
+                        job.dismissed = job.note.is_none();
+                    }
+                } else {
+                    close_notes(&notes, &mut jobs).await;
+                }
+            }
+        }
     }
     close_all(&notes, &mut jobs).await;
 }
@@ -252,6 +300,8 @@ mod tests {
             files_total: 1,
             bytes_done: 45,
             bytes_total: 100,
+            file_bytes_done: 45,
+            file_bytes_total: 100,
             finished: false,
             error: None,
             saved: Vec::new(),
@@ -350,7 +400,7 @@ mod tests {
         );
 
         let ended = jobs.finished_backups(start + BACKUP_IDLE);
-        let outcome = ended[0].1.as_ref().unwrap();
+        let outcome = ended[0].outcome.as_ref().unwrap();
         assert_eq!(outcome.body, "4 photos and videos saved");
         assert!(jobs.0.is_empty());
     }
@@ -382,5 +432,58 @@ mod tests {
         jobs.dismiss(4);
         jobs.update(start + REFRESH, receiving);
         assert!(shown(&mut jobs, start + REFRESH * 2).is_empty());
+    }
+
+    fn photo(number: usize, finished: bool) -> TransferProgress {
+        TransferProgress {
+            backup: true,
+            current_file: "Photos/Pixel/2026-12/a.jpg".to_string(),
+            files_done: if finished { number } else { number - 1 },
+            files_total: 4,
+            finished,
+            ..progress("1", TransferDirection::Receive)
+        }
+    }
+
+    #[test]
+    fn a_counted_backup_shows_the_whole_and_ends_right_after_the_last_photo() {
+        let (mut jobs, start) = (Jobs::default(), Instant::now());
+        for number in 1..=3 {
+            jobs.update(start, photo(number, true));
+        }
+        jobs.update(start, photo(4, false));
+        let title = "Backing up photos from Pixel";
+        assert_eq!(
+            shown(&mut jobs, start + REFRESH),
+            [text(title, "(4/4) a.jpg · 86%")]
+        );
+        assert!(jobs.finished_backups(start + BACKUP_IDLE).is_empty());
+
+        jobs.update(start, photo(4, true));
+        let ended = jobs.finished_backups(start);
+        assert_eq!(
+            ended[0].outcome.as_ref().unwrap().body,
+            "4 photos and videos saved"
+        );
+        assert_eq!(ended[0].stopped, None);
+    }
+
+    #[test]
+    fn a_backup_that_goes_quiet_is_reported_as_stopped_once() {
+        let (mut jobs, start) = (Jobs::default(), Instant::now());
+        jobs.update(start, photo(1, true));
+        assert!(jobs.finished_backups(start + REFRESH).is_empty());
+
+        let stopped = jobs.finished_backups(start + BACKUP_IDLE)[0]
+            .stopped
+            .clone()
+            .unwrap();
+        assert!(stopped.is_over());
+        assert_eq!(
+            stopped.error.as_deref(),
+            Some("stopped after 1 of 4 photos")
+        );
+        jobs.update(start + BACKUP_IDLE, stopped);
+        assert!(jobs.0.is_empty());
     }
 }

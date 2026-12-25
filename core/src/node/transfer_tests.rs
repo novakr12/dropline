@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::TrustedPeer;
-use crate::protocol::{hash_file, recv_file_stream, send_file_stream, write_envelope};
+use crate::protocol::{Batch, hash_file, recv_file_stream, send_file_stream, write_envelope};
 use crate::sha256_hex;
 use std::path::Path;
 use tokio::io::AsyncWriteExt;
@@ -170,6 +170,7 @@ async fn cut_connection_leaves_nothing_behind_and_is_reported() {
         files: vec![meta("movie.mkv", &bytes)],
         total_bytes: bytes.len() as u64,
         backup: false,
+        batch: None,
     };
     write_envelope(&mut tls, &offer).await.unwrap();
     let reply = read_envelope(&mut tls).await.unwrap();
@@ -242,6 +243,7 @@ async fn transfers_with_the_same_id_do_not_share_a_temporary_file() {
             files: vec![meta("clip.mp4", bytes)],
             total_bytes: bytes.len() as u64,
             backup: false,
+            batch: None,
         };
         write_envelope(&mut tls, &offer).await.unwrap();
         let reply = read_envelope(&mut tls).await.unwrap();
@@ -579,12 +581,23 @@ async fn address_that_worked_is_kept_when_the_home_address_is_unreachable() {
 }
 
 async fn back_up(from: &TestNode, to: &TestNode, name: &str, bytes: &[u8]) -> Envelope {
+    back_up_batch(from, to, name, bytes, None).await
+}
+
+async fn back_up_batch(
+    from: &TestNode,
+    to: &TestNode,
+    name: &str,
+    bytes: &[u8],
+    batch: Option<Batch>,
+) -> Envelope {
     let (_, mut tls, _) = from.node.connect_verified(&to.fp()).await.unwrap();
     let offer = Envelope::FileOffer {
         transfer_id: "backup".to_string(),
         files: vec![meta(name, bytes)],
         total_bytes: bytes.len() as u64,
         backup: true,
+        batch,
     };
     write_envelope(&mut tls, &offer).await.unwrap();
     let reply = read_envelope(&mut tls).await.unwrap();
@@ -923,4 +936,50 @@ async fn received_files_are_offered_for_opening() {
     .expect("receiver never reported the second transfer");
 
     assert_eq!(paths.len(), 2);
+}
+
+#[tokio::test]
+async fn a_backup_batch_reports_its_place_in_the_whole_backup() {
+    let (phone, computer) = paired("batch").await;
+    let mut events = computer.node.subscribe();
+    for number in 1..=2 {
+        let batch = Some(Batch { number, total: 2 });
+        let name = format!("Photos/{number}.jpg");
+        let done = back_up_batch(&phone, &computer, &name, b"x", batch).await;
+        assert!(matches!(done, Envelope::FileComplete { ok: true, .. }));
+    }
+
+    let mut seen = Vec::new();
+    while seen.last() != Some(&(2, true)) {
+        if let NodeEvent::TransferUpdated(progress) = events.recv().await.unwrap() {
+            assert_eq!(progress.files_total, 2);
+            assert_eq!(progress.is_over(), progress.files_done == 2);
+            seen.push((progress.files_done, progress.finished));
+        }
+    }
+    assert_eq!(seen, [(0, false), (1, true), (1, false), (2, true)]);
+}
+
+#[tokio::test]
+async fn a_transfer_reports_the_whole_and_the_current_file() {
+    let (sender, receiver) = paired("both-bars").await;
+    let mut events = receiver.node.subscribe();
+    let files = ["a.bin", "b.bin"].map(|name| sender.file("out", name, &pattern(512 * 1024)));
+    sender
+        .node
+        .send_files(&receiver.fp(), files.to_vec())
+        .await
+        .unwrap();
+
+    loop {
+        let NodeEvent::TransferUpdated(progress) = events.recv().await.unwrap() else {
+            continue;
+        };
+        if progress.finished {
+            break assert_eq!(progress.fraction(), 1.0);
+        }
+        let before = progress.files_done as u64 * 512 * 1024;
+        assert_eq!(progress.bytes_done, before + progress.file_bytes_done);
+        assert_eq!(progress.file_bytes_total, 512 * 1024);
+    }
 }

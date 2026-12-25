@@ -1,6 +1,12 @@
-# Dropline
+<p align="center">
+  <img src="assets/dropline.svg" width="96" alt="Dropline logo">
+</p>
+
+<h1 align="center">Dropline</h1>
 
 Fast, local-first cross-device file drop, clipboard sync, and link/note pusher over LAN and Tailscale.
+
+![Dropline showing three devices and a running photo backup](screenshots/devices.png)
 
 ## Features
 
@@ -9,10 +15,12 @@ Fast, local-first cross-device file drop, clipboard sync, and link/note pusher o
 - **Works over other VPNs** such as WireGuard and ZeroTier: pair once using the device's VPN address and Dropline remembers it
 - **Chunked file streaming** with SHA-256 verification, path-traversal protection, and atomic `.part` commits
 - **Photo backup** from Android: press **Back up now** on the phone to copy new camera photos and videos, plus any other photo folders you choose there, to `Photos/<phone name>/<year-month>/` in the download folder, or to a separate photo folder chosen in Settings
+- **Two progress bars** when several files or photos are on the way: one for the whole job and one for the current file
 - **Progress notifications** while sending, receiving and backing up photos (on Windows the progress is in the tray icon tooltip)
 - **Clipboard sync** for text and PNG images (`wl-paste`/`wl-copy` on Wayland, `arboard` fallback) with loop prevention
 - **Push URLs & notes** to paired devices (`http://` and `https://` validated)
 - **System tray**: closing the window keeps Dropline receiving in the background; quit from the tray menu (GNOME needs the AppIndicator extension, otherwise closing the window quits)
+- **Update notice on Windows**: asks GitHub at most once a day when you open the window, and you can turn it off in settings. On Linux your package manager does this
 - **GUI + CLI + headless daemon** sharing a single binary
 
 ## Usage

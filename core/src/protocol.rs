@@ -25,6 +25,12 @@ pub struct FileMeta {
     pub sha256: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Batch {
+    pub number: usize,
+    pub total: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Envelope {
@@ -67,6 +73,8 @@ pub enum Envelope {
         total_bytes: u64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         backup: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        batch: Option<Batch>,
     },
     FileAccept {
         transfer_id: String,

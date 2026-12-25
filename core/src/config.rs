@@ -25,6 +25,7 @@ pub struct Config {
     pub sync_clipboard: bool,
     pub sync_clipboard_images_over_tailscale: bool,
     pub notifications: bool,
+    pub check_for_updates: bool,
     pub theme: ThemeMode,
     pub accent_hex: String,
 }
@@ -44,6 +45,7 @@ impl Default for Config {
             sync_clipboard: true,
             sync_clipboard_images_over_tailscale: false,
             notifications: true,
+            check_for_updates: true,
             theme: ThemeMode::Dark,
             accent_hex: "#E4E4E7".to_string(),
         }

@@ -1,9 +1,15 @@
 use std::io;
+use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 pub const DOWNLOADS: &str = "https://github.com/novakr12/dropline/releases/latest";
 
+pub const CHECKS_DAILY: bool = cfg!(target_os = "windows");
+
 const LATEST: &str = "https://api.github.com/repos/novakr12/dropline/releases/latest";
+const CHECK_FILE: &str = "update-check";
+const CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum UpdateCheck {
@@ -91,9 +97,36 @@ pub async fn check(current: &str) -> UpdateCheck {
     }
 }
 
+pub async fn daily_check(config_dir: &Path, current: &str) -> Option<String> {
+    let file = config_dir.join(CHECK_FILE);
+    if !checked_recently(&file) {
+        let latest = match check(current).await {
+            UpdateCheck::Available(version) => Some(version),
+            UpdateCheck::UpToDate => Some(current.to_string()),
+            _ => None,
+        };
+        if let Some(latest) = latest {
+            let _ = std::fs::write(&file, latest);
+        }
+    }
+    remembered_update(&file, current)
+}
+
+fn checked_recently(file: &Path) -> bool {
+    std::fs::metadata(file)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|time| time.elapsed().is_ok_and(|age| age < CHECK_EVERY))
+}
+
+fn remembered_update(file: &Path, current: &str) -> Option<String> {
+    let latest = std::fs::read_to_string(file).ok()?;
+    (parse_version(&latest)? > parse_version(current)?).then_some(latest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
 
     #[test]
     fn only_a_higher_version_counts_as_an_update() {
@@ -113,5 +146,41 @@ mod tests {
         for tag in ["nightly", "v0.2", "v0.2.0-beta"] {
             assert_eq!(check(tag), None);
         }
+    }
+
+    #[test]
+    fn the_daily_answer_is_remembered() {
+        let dir =
+            std::env::temp_dir().join(format!("dropline-update-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CHECK_FILE);
+        assert!(!checked_recently(&file));
+        std::fs::write(&file, "0.1.10").unwrap();
+        assert!(checked_recently(&file));
+        assert_eq!(
+            remembered_update(&file, "0.1.9"),
+            Some("0.1.10".to_string())
+        );
+        assert_eq!(remembered_update(&file, "0.1.10"), None);
+        let old = std::time::SystemTime::now() - Duration::from_secs(25 * 60 * 60);
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert!(!checked_recently(&file));
+        let future = std::time::SystemTime::now() + Duration::from_secs(60 * 60);
+        File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(future)
+            .unwrap();
+        assert!(!checked_recently(&file));
+        std::fs::write(&file, "junk").unwrap();
+        assert_eq!(remembered_update(&file, "0.1.9"), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

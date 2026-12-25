@@ -63,7 +63,9 @@ impl DroplineApp {
                 Task::none()
             }
             NodeEvent::TransferUpdated(prog) => {
-                self.active_transfer = Some(prog);
+                if !prog.finished || prog.is_over() {
+                    self.active_transfer = Some(prog);
+                }
                 Task::none()
             }
             NodeEvent::ActivityAdded(item) => {

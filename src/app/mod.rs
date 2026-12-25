@@ -102,11 +102,13 @@ pub enum Message {
     ToggleSyncClipboard(bool),
     ToggleSyncImagesTs(bool),
     ToggleNotifications(bool),
+    ToggleUpdateCheck(bool),
     SetThemeMode(ThemeMode),
     SetAccent(String),
     SaveSettings,
     CheckForUpdates,
     UpdateChecked(UpdateCheck),
+    NewVersionFound(Option<String>),
     OpenDownloads,
     FlushDroppedFiles(u64),
 }
@@ -234,14 +236,30 @@ impl DroplineApp {
         if let Some(id) = self.window_id
             && !cannot_raise
         {
-            return Task::batch([window::minimize(id, false), window::gain_focus(id)]);
+            return Task::batch([
+                window::minimize(id, false),
+                window::gain_focus(id),
+                self.daily_update_check(),
+            ]);
         }
         let (id, opened) = window::open(window_settings());
         let close_old = self.window_id.replace(id).map(window::close);
         Task::batch([
             opened.map(Message::WindowOpened),
             close_old.unwrap_or_else(Task::none),
+            self.daily_update_check(),
         ])
+    }
+
+    fn daily_update_check(&self) -> Task<Message> {
+        if !updates::CHECKS_DAILY || !self.cfg.check_for_updates {
+            return Task::none();
+        }
+        let node = self.node.clone();
+        Task::perform(
+            async move { updates::daily_check(node.config_dir(), env!("CARGO_PKG_VERSION")).await },
+            Message::NewVersionFound,
+        )
     }
 
     fn hide_window(&mut self) -> Task<Message> {
@@ -458,6 +476,10 @@ impl DroplineApp {
                 self.cfg.notifications = v;
                 Task::none()
             }
+            Message::ToggleUpdateCheck(v) => {
+                self.cfg.check_for_updates = v;
+                Task::none()
+            }
             Message::SetThemeMode(mode) => {
                 self.cfg.theme = mode;
                 self.refresh_theme_cache();
@@ -478,6 +500,12 @@ impl DroplineApp {
             }
             Message::UpdateChecked(result) => {
                 self.update_check = result;
+                Task::none()
+            }
+            Message::NewVersionFound(version) => {
+                if let Some(version) = version {
+                    self.update_check = UpdateCheck::Available(version);
+                }
                 Task::none()
             }
             Message::OpenDownloads => Task::perform(

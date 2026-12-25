@@ -2,8 +2,10 @@ use super::{DroplineApp, Message, TAB_BAR_HEIGHT, TAB_BAR_WIDTH, TAB_WIDTH, Tab}
 use crate::theme::{self, ACCENT_PRESETS, Palette};
 use dropline_core::config::ThemeMode;
 use dropline_core::node::{PairStage, PendingKind};
-use dropline_core::updates::UpdateCheck;
-use dropline_core::{ActivityKind, LinkKind, TransferDirection, format_bytes, short_fingerprint};
+use dropline_core::updates::{self, UpdateCheck};
+use dropline_core::{
+    ActivityKind, LinkKind, TransferDirection, TransferProgress, format_bytes, short_fingerprint,
+};
 use iced::font::{self, Font};
 use iced::widget::{
     Space, button, checkbox, column, container, image, row, scrollable, stack, text, text_input,
@@ -80,6 +82,141 @@ fn rule<'a>(palette: Palette) -> Element<'a, Message> {
     container(Space::new().height(1))
         .width(Length::Fill)
         .style(theme::divider_bar(palette))
+        .into()
+}
+
+fn progress_bar<'a>(
+    ratio: f32,
+    height: f32,
+    error: bool,
+    palette: Palette,
+) -> Element<'a, Message> {
+    let fill_units = (ratio * 1000.0).round() as u16;
+    let bar_row = if fill_units == 0 {
+        row![container(Space::new().height(Length::Fixed(height))).width(Length::Fill)]
+    } else if fill_units >= 1000 {
+        row![
+            container(Space::new().height(Length::Fixed(height)))
+                .width(Length::Fill)
+                .style(theme::progress_bar_fill(palette, error)),
+        ]
+    } else {
+        row![
+            container(Space::new().height(Length::Fixed(height)))
+                .width(Length::FillPortion(fill_units))
+                .style(theme::progress_bar_fill(palette, error)),
+            container(Space::new().height(Length::Fixed(height)))
+                .width(Length::FillPortion(1000 - fill_units)),
+        ]
+    };
+
+    container(bar_row)
+        .width(Length::Fill)
+        .style(theme::progress_bar_bg(palette))
+        .into()
+}
+
+fn transfer_card<'a>(prog: &'a TransferProgress, palette: Palette) -> Element<'a, Message> {
+    let several = prog.files_total > 1;
+    let ratio = prog.fraction();
+    let sending = prog.direction == TransferDirection::Send;
+    let dir_label = match prog.direction {
+        TransferDirection::Send => "Sending",
+        TransferDirection::Receive => "Receiving",
+    };
+    let title = if let Some(ref err) = prog.error {
+        format!("Failed: {err}")
+    } else if prog.is_over() {
+        if prog.backup {
+            format!("Photo backup complete · {}", prog.peer_name)
+        } else {
+            format!("{dir_label} complete · {}", prog.peer_name)
+        }
+    } else if prog.current_file == "Preparing…" {
+        format!("Preparing transfer to {}…", prog.peer_name)
+    } else if prog.backup {
+        format!("Backing up photos from {}", prog.peer_name)
+    } else if several {
+        if sending {
+            format!("Sending {} files to {}", prog.files_total, prog.peer_name)
+        } else {
+            format!(
+                "Receiving {} files from {}",
+                prog.files_total, prog.peer_name
+            )
+        }
+    } else if sending {
+        format!("Sending {} to {}", prog.file_label(), prog.peer_name)
+    } else {
+        format!("Receiving {} from {}", prog.file_label(), prog.peer_name)
+    };
+
+    let size_text = if several {
+        format!("{}%", (ratio * 100.0).floor() as u32)
+    } else {
+        format!(
+            "{} / {}",
+            format_bytes(prog.bytes_done),
+            format_bytes(prog.bytes_total)
+        )
+    };
+
+    let mut header_row = row![
+        text(title).size(12).color(palette.text),
+        Space::new().width(Length::Fill),
+        text(size_text).size(11).color(palette.muted),
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    if prog.is_over() {
+        if !prog.saved.is_empty() {
+            header_row = header_row.push(open_buttons(&prog.saved, true, palette));
+        }
+        header_row = header_row.push(
+            button(text("×").size(12))
+                .padding([1, 6])
+                .style(theme::subtle_button(palette))
+                .on_press(Message::DismissTransfer),
+        );
+    }
+
+    let mut body = column![
+        header_row,
+        progress_bar(ratio, 6.0, prog.error.is_some(), palette),
+    ]
+    .spacing(6);
+
+    if several && !prog.is_over() && prog.file_bytes_total > 0 {
+        body = body
+            .push(
+                row![
+                    container(
+                        text(prog.file_label())
+                            .size(11)
+                            .color(palette.muted)
+                            .wrapping(text::Wrapping::None)
+                    )
+                    .width(Length::Fill)
+                    .clip(true),
+                    text(format!(
+                        "{} / {}",
+                        format_bytes(prog.file_bytes_done),
+                        format_bytes(prog.file_bytes_total)
+                    ))
+                    .size(11)
+                    .color(palette.muted),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .push(progress_bar(prog.file_fraction(), 4.0, false, palette));
+    }
+
+    container(body)
+        .padding([10, 12])
+        .width(Length::Fill)
+        .style(theme::card_box(palette))
         .into()
 }
 
@@ -172,6 +309,16 @@ impl DroplineApp {
             left: 0.0,
         });
 
+        let update_chip = match &self.update_check {
+            UpdateCheck::Available(version) if updates::CHECKS_DAILY => Some(
+                button(text(format!("v{version} is out")).size(10).line_height(1.0))
+                    .padding([3, 7])
+                    .style(theme::primary_button(palette))
+                    .on_press(Message::OpenDownloads),
+            ),
+            _ => None,
+        };
+
         row![
             column![
                 row![
@@ -181,6 +328,7 @@ impl DroplineApp {
                         .font(semibold())
                         .color(palette.text),
                     version_badge,
+                    update_chip,
                 ]
                 .spacing(7)
                 .align_y(Alignment::Center),
@@ -515,84 +663,7 @@ impl DroplineApp {
         );
 
         if let Some(ref prog) = self.active_transfer {
-            let ratio = if prog.bytes_total == 0 {
-                if prog.finished { 1.0 } else { 0.0 }
-            } else {
-                (prog.bytes_done as f32 / prog.bytes_total as f32).clamp(0.0, 1.0)
-            };
-            let dir_label = match prog.direction {
-                TransferDirection::Send => "Sending",
-                TransferDirection::Receive => "Receiving",
-            };
-            let title = if let Some(ref err) = prog.error {
-                format!("Failed: {err}")
-            } else if prog.finished {
-                format!("{dir_label} complete · {}", prog.peer_name)
-            } else if prog.current_file == "Preparing…" {
-                format!("Preparing transfer to {}…", prog.peer_name)
-            } else {
-                format!("{dir_label} {} → {}", prog.current_file, prog.peer_name)
-            };
-
-            let fill_units = (ratio * 1000.0).round() as u16;
-            let bar_row = if fill_units == 0 {
-                row![container(Space::new().height(Length::Fixed(6.0))).width(Length::Fill)]
-            } else if fill_units >= 1000 {
-                row![
-                    container(Space::new().height(Length::Fixed(6.0)))
-                        .width(Length::Fill)
-                        .style(theme::progress_bar_fill(palette, prog.error.is_some())),
-                ]
-            } else {
-                row![
-                    container(Space::new().height(Length::Fixed(6.0)))
-                        .width(Length::FillPortion(fill_units))
-                        .style(theme::progress_bar_fill(palette, prog.error.is_some())),
-                    container(Space::new().height(Length::Fixed(6.0)))
-                        .width(Length::FillPortion(1000 - fill_units)),
-                ]
-            };
-
-            let mut header_row = row![
-                text(title).size(12).color(palette.text),
-                Space::new().width(Length::Fill),
-                text(format!(
-                    "{} / {}",
-                    format_bytes(prog.bytes_done),
-                    format_bytes(prog.bytes_total)
-                ))
-                .size(11)
-                .color(palette.muted),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-            if prog.finished {
-                if !prog.saved.is_empty() {
-                    header_row = header_row.push(open_buttons(&prog.saved, true, palette));
-                }
-                header_row = header_row.push(
-                    button(text("×").size(12))
-                        .padding([1, 6])
-                        .style(theme::subtle_button(palette))
-                        .on_press(Message::DismissTransfer),
-                );
-            }
-
-            col = col.push(
-                container(
-                    column![
-                        header_row,
-                        container(bar_row)
-                            .width(Length::Fill)
-                            .style(theme::progress_bar_bg(palette)),
-                    ]
-                    .spacing(6),
-                )
-                .padding([10, 12])
-                .width(Length::Fill)
-                .style(theme::card_box(palette)),
-            );
+            col = col.push(transfer_card(prog, palette));
         }
 
         let quick_bar = container(
@@ -866,6 +937,13 @@ impl DroplineApp {
                     .size(15)
                     .text_size(12)
                     .on_toggle(Message::ToggleNotifications),
+                updates::CHECKS_DAILY.then(|| {
+                    checkbox(self.cfg.check_for_updates)
+                        .label("Check for updates once a day")
+                        .size(15)
+                        .text_size(12)
+                        .on_toggle(Message::ToggleUpdateCheck)
+                }),
                 row![
                     text("Theme").size(11).color(palette.muted),
                     button(text("Dark").size(11))
