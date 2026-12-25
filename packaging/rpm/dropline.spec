@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.15
+Version:        0.1.16
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -77,6 +77,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Fri Dec 25 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.16-1
+- Show the first words of copied text that starts with blank lines
+
 * Fri Dec 25 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.15-1
 - Show one progress bar for the whole job and one for the current file
 - Tell Windows users when a new version is out

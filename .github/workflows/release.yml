@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Dropline release version (e.g. 0.1.15)"
+        description: "Dropline release version (e.g. 0.1.16)"
         type: string
-        default: "0.1.15"
+        default: "0.1.16"
         required: true
       publish:
         description: "Create GitHub release"

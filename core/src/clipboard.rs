@@ -43,9 +43,10 @@ impl ClipboardPayload {
     pub fn preview(&self) -> String {
         match self {
             Self::Text(s) => {
-                let first_line = s.lines().next().unwrap_or("").trim();
+                let text = s.trim();
+                let first_line = text.lines().next().unwrap_or("").trim_end();
                 let mut out: String = first_line.chars().take(64).collect();
-                if first_line.chars().count() > 64 || s.lines().count() > 1 {
+                if first_line.chars().count() > 64 || text.lines().count() > 1 {
                     out.push('…');
                 }
                 if out.is_empty() {
@@ -423,6 +424,31 @@ mod tests {
         assert!(!is_sensitive_clipboard_types(
             "text/plain;charset=utf-8\nimage/png\n"
         ));
+    }
+
+    #[test]
+    fn previews_skip_blank_space_around_the_text() {
+        assert_eq!(
+            ClipboardPayload::Text("\n\n   \n  hello".to_string()).preview(),
+            "hello"
+        );
+        assert_eq!(
+            ClipboardPayload::Text("hello\n\n".to_string()).preview(),
+            "hello"
+        );
+        assert_eq!(
+            ClipboardPayload::Text("\n  one\n  two\n".to_string()).preview(),
+            "one…"
+        );
+        assert_eq!(
+            ClipboardPayload::Text("  \n ".to_string()).preview(),
+            "(empty text)"
+        );
+        let long = "a".repeat(70);
+        assert_eq!(
+            ClipboardPayload::Text(long).preview(),
+            format!("{}…", "a".repeat(64))
+        );
     }
 
     #[test]
