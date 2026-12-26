@@ -26,6 +26,13 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.19" date="2026-12-26">
+      <description>
+        <ul>
+          <li>File transfers now hash and send each file in a single pass, with one connection and one read from disk, and still work with older versions of Dropline.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.18" date="2026-12-26">
       <description>
         <ul>
