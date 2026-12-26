@@ -8,7 +8,7 @@ use crate::discovery::connect_to_endpoints;
 use crate::identity::{PairingInfo, pair_commitment, random_nonce, sas_code};
 use crate::notify::validate_open_url;
 use crate::protocol::{
-    Envelope, FileMeta, hash_file, read_envelope, read_envelope_up_to, send_file_stream,
+    Envelope, FileMeta, hash_file, read_envelope, read_envelope_up_to, send_file_stream_hashing,
     write_envelope,
 };
 use crate::{
@@ -18,9 +18,50 @@ use crate::{
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(65);
 const FAILURE_REASON_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Offer a batch of files and read the receiver's answer.
+async fn offer_files(tls: &mut TlsStream<TcpStream>, offer: &Envelope) -> Result<Envelope, String> {
+    let offer_bytes = serde_json::to_vec(offer).map_or(0, |v| v.len());
+    if offer_bytes > crate::MAX_TRUSTED_ENVELOPE_BYTES {
+        return Err("too many files for one transfer; send fewer at a time".to_string());
+    }
+    async {
+        write_envelope(tls, offer).await?;
+        tokio::time::timeout(Duration::from_secs(65), read_envelope(tls))
+            .await
+            .map_err(|_| "timed out waiting for the peer to accept".to_string())?
+    }
+    .await
+    .map_err(|e| {
+        if offer_bytes > crate::MAX_ENVELOPE_BYTES {
+            format!("{e} (an older Dropline there can't take this many files; update it)")
+        } else {
+            e
+        }
+    })
+}
+
+/// Fill in the digests of an offered batch, for peers that expect them up front.
+async fn hash_entries(entries: &[(PathBuf, FileMeta)]) -> Result<Vec<(PathBuf, FileMeta)>, String> {
+    let mut hashed = Vec::with_capacity(entries.len());
+    for (path, meta) in entries {
+        let (size, sha256) = hash_file(path).await?;
+        hashed.push((
+            path.clone(),
+            FileMeta {
+                rel_path: meta.rel_path.clone(),
+                size,
+                sha256,
+            },
+        ));
+    }
+    Ok(hashed)
+}
 
 struct PairProgressGuard<'a>(&'a SharedState);
 
@@ -278,7 +319,9 @@ impl DroplineNode {
         self.inner
             .emit(NodeEvent::TransferUpdated(progress.clone()));
 
-        drop(self.connect_verified(peer_fp).await?);
+        // One connection for the whole transfer: an unreachable peer fails before any file is
+        // opened, and no file is ever read twice.
+        let (_, mut tls, link) = self.connect_verified(peer_fp).await?;
 
         let mut entries = Vec::with_capacity(paths.len());
         let mut total_bytes = 0u64;
@@ -288,68 +331,125 @@ impl DroplineNode {
                 .and_then(|n| n.to_str())
                 .ok_or_else(|| format!("invalid file name: {}", path.display()))?
                 .to_string();
-            let (size, sha) = hash_file(path).await?;
+            let size = tokio::fs::metadata(path)
+                .await
+                .map_err(|e| format!("open {}: {e}", path.display()))?
+                .len();
             total_bytes += size;
             entries.push((
                 path.clone(),
                 FileMeta {
                     rel_path: name,
                     size,
-                    sha256: sha,
+                    sha256: String::new(),
                 },
             ));
         }
 
-        let (_, mut tls, link) = self.connect_verified(peer_fp).await?;
         let offer = Envelope::FileOffer {
             transfer_id: transfer_id.clone(),
             files: entries.iter().map(|(_, m)| m.clone()).collect(),
             total_bytes,
             backup: false,
             batch: None,
+            streamed_hashes: true,
         };
-        let offer_bytes = serde_json::to_vec(&offer).map_or(0, |v| v.len());
-        if offer_bytes > crate::MAX_TRUSTED_ENVELOPE_BYTES {
-            return Err("too many files for one transfer; send fewer at a time".to_string());
-        }
-        let reply = async {
-            write_envelope(&mut tls, &offer).await?;
-            tokio::time::timeout(Duration::from_secs(65), read_envelope(&mut tls))
-                .await
-                .map_err(|_| "timed out waiting for the peer to accept".to_string())?
-        }
-        .await
-        .map_err(|e| {
-            if offer_bytes > crate::MAX_ENVELOPE_BYTES {
-                format!("{e} (an older Dropline there can't take this many files; update it)")
-            } else {
-                e
-            }
-        })?;
-        match reply {
-            Envelope::FileAccept { accepted: true, .. } => {}
+        let streamed = match offer_files(&mut tls, &offer).await? {
+            Envelope::FileAccept {
+                accepted: true,
+                streamed_hashes,
+                ..
+            } => streamed_hashes,
             Envelope::FileAccept {
                 accepted: false,
                 reason,
                 ..
-            } => {
-                return Err(reason.unwrap_or_else(|| "transfer declined".to_string()));
-            }
+            } => return Err(reason.unwrap_or_else(|| "transfer declined".to_string())),
             _ => return Err("unexpected response to file offer".to_string()),
-        }
+        };
 
         let files_total = entries.len();
         let progress = TransferProgress {
             bytes_total: total_bytes,
             ..progress
         };
+        let (link, saved_paths) = if streamed {
+            let saved = self
+                .stream_entries(tls, &entries, &transfer_id, total_bytes, &progress, true)
+                .await?;
+            (link, saved)
+        } else {
+            // A peer that ignored `streamed_hashes` checks every file against the digests in the
+            // offer, so hash the files here and offer them again on a fresh connection.
+            drop(tls);
+            let hashed = hash_entries(&entries).await?;
+            let (_, mut tls, link) = self.connect_verified(peer_fp).await?;
+            let offer = Envelope::FileOffer {
+                transfer_id: transfer_id.clone(),
+                files: hashed.iter().map(|(_, m)| m.clone()).collect(),
+                total_bytes,
+                backup: false,
+                batch: None,
+                streamed_hashes: false,
+            };
+            match offer_files(&mut tls, &offer).await? {
+                Envelope::FileAccept { accepted: true, .. } => {}
+                Envelope::FileAccept {
+                    accepted: false,
+                    reason,
+                    ..
+                } => return Err(reason.unwrap_or_else(|| "transfer declined".to_string())),
+                _ => return Err("unexpected response to file offer".to_string()),
+            }
+            let saved = self
+                .stream_entries(tls, &hashed, &transfer_id, total_bytes, &progress, false)
+                .await?;
+            (link, saved)
+        };
+
+        self.inner
+            .emit(NodeEvent::TransferUpdated(TransferProgress {
+                current_file: String::new(),
+                files_done: files_total,
+                bytes_done: total_bytes,
+                finished: true,
+                ..progress
+            }));
+
+        let summary = if files_total == 1 {
+            entries[0].1.rel_path.clone()
+        } else {
+            format!("{files_total} files")
+        };
+        self.inner.emit_activity(
+            &peer_name,
+            ActivityKind::FileSent,
+            summary,
+            format!("{} via {}", format_bytes(total_bytes), link.label()),
+            paths,
+        );
+        Ok(saved_paths)
+    }
+
+    /// Stream every file over `tls` while hashing it, and with `digests` send the resulting
+    /// `FileDigests` envelope once all bytes are on the wire. Returns the paths the peer saved.
+    async fn stream_entries(
+        &self,
+        tls: TlsStream<TcpStream>,
+        entries: &[(PathBuf, FileMeta)],
+        transfer_id: &str,
+        total_bytes: u64,
+        progress: &TransferProgress,
+        digests: bool,
+    ) -> Result<Vec<String>, String> {
         let (mut reader, mut writer) = tokio::io::split(tls);
         let sending = async {
             let mut bytes_done = 0u64;
             let mut last_emit = std::time::Instant::now();
+            let mut hashes = Vec::with_capacity(entries.len());
             for (idx, (path, meta)) in entries.iter().enumerate() {
                 let mut sent = bytes_done;
-                send_file_stream(&mut writer, path, meta.size, |chunk| {
+                let digest = send_file_stream_hashing(&mut writer, path, meta.size, |chunk| {
                     sent += chunk;
                     if last_emit.elapsed() >= Duration::from_millis(80) || sent == total_bytes {
                         self.inner
@@ -365,7 +465,18 @@ impl DroplineNode {
                     }
                 })
                 .await?;
+                hashes.push(digest);
                 bytes_done += meta.size;
+            }
+            if digests {
+                write_envelope(
+                    &mut writer,
+                    &Envelope::FileDigests {
+                        transfer_id: transfer_id.to_string(),
+                        hashes,
+                    },
+                )
+                .await?;
             }
             Ok::<(), String>(())
         };
@@ -396,28 +507,6 @@ impl DroplineNode {
         if !ok {
             return Err(reason.unwrap_or_else(|| "transfer failed on peer".to_string()));
         }
-
-        self.inner
-            .emit(NodeEvent::TransferUpdated(TransferProgress {
-                current_file: String::new(),
-                files_done: files_total,
-                bytes_done: total_bytes,
-                finished: true,
-                ..progress
-            }));
-
-        let summary = if files_total == 1 {
-            entries[0].1.rel_path.clone()
-        } else {
-            format!("{files_total} files")
-        };
-        self.inner.emit_activity(
-            &peer_name,
-            ActivityKind::FileSent,
-            summary,
-            format!("{} via {}", format_bytes(total_bytes), link.label()),
-            paths,
-        );
         Ok(saved_paths)
     }
 

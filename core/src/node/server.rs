@@ -6,8 +6,9 @@ use crate::notify::{
     open_url_safely, send_file_notification, send_notification, validate_open_url,
 };
 use crate::protocol::{
-    Batch, ClipboardKind, Envelope, FileMeta, keep_one_copy, read_envelope, read_envelope_up_to,
-    recv_file_stream, remove_abandoned_parts, write_envelope,
+    Batch, ClipboardKind, Envelope, FileMeta, StagedFile, commit_staged_file, keep_one_copy,
+    read_envelope, read_envelope_up_to, recv_file_stream, recv_file_stream_staged,
+    remove_abandoned_parts, write_envelope,
 };
 use crate::tls::peer_cert_fingerprint;
 use crate::{
@@ -26,6 +27,29 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
 const DISCARD_TIMEOUT: Duration = Duration::from_secs(5);
+const DIGEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Remove the `.part` files a transfer staged but never moved into place.
+async fn discard_staged(files: &[StagedFile]) {
+    for file in files {
+        let _ = tokio::fs::remove_file(&file.part_path).await;
+    }
+}
+
+/// Move one verified `.part` file into place and, for a backup, drop it again if an identical
+/// copy is already kept.
+async fn commit_one(file: &StagedFile, dest_dir: &Path, backup: bool) -> Result<PathBuf, String> {
+    let path = commit_staged_file(file, dest_dir).await?;
+    if !backup {
+        return Ok(path);
+    }
+    let meta = FileMeta {
+        rel_path: file.rel_path.clone(),
+        size: file.size,
+        sha256: file.sha256.clone(),
+    };
+    keep_one_copy(dest_dir, &meta, path).await
+}
 
 pub(crate) async fn run_accept_loop(
     state: Arc<SharedState>,
@@ -134,10 +158,18 @@ async fn handle_connection(
             total_bytes,
             backup,
             batch,
+            streamed_hashes,
         } => {
             let batch = batch.filter(|b| backup && (1..=b.total).contains(&b.number));
-            conn.on_file_offer(transfer_id, files, total_bytes, backup, batch)
-                .await
+            conn.on_file_offer(
+                transfer_id,
+                files,
+                total_bytes,
+                backup,
+                batch,
+                streamed_hashes,
+            )
+            .await
         }
         Envelope::ClipboardPush { kind, size, sha256 } => {
             conn.on_clipboard_push(kind, size, sha256).await
@@ -149,7 +181,8 @@ async fn handle_connection(
         | Envelope::PairNonce { .. }
         | Envelope::PairResponse { .. }
         | Envelope::FileAccept { .. }
-        | Envelope::FileComplete { .. } => Ok(()),
+        | Envelope::FileComplete { .. }
+        | Envelope::FileDigests { .. } => Ok(()),
     }
 }
 
@@ -348,6 +381,7 @@ impl Connection {
         total_bytes: u64,
         backup: bool,
         batch: Option<Batch>,
+        streamed_hashes: bool,
     ) -> Result<(), String> {
         let cfg = self.state.config.read().await.clone();
         let peer_name = match &self.trusted {
@@ -380,6 +414,7 @@ impl Connection {
             transfer_id: transfer_id.clone(),
             accepted: refusal.is_none(),
             reason: refusal.map(ToString::to_string),
+            streamed_hashes: refusal.is_none() && streamed_hashes,
         };
         write_envelope(&mut self.tls, &answer).await?;
         if refusal.is_some() {
@@ -411,10 +446,14 @@ impl Connection {
             saved: Vec::new(),
             backup,
         };
-        let saved = match self
-            .receive_files(&files, dest_dir, backup, &progress)
-            .await
-        {
+        let received = if streamed_hashes {
+            self.receive_files_streamed(&files, dest_dir, backup, &transfer_id, &progress)
+                .await
+        } else {
+            self.receive_files(&files, dest_dir, backup, &progress)
+                .await
+        };
+        let saved = match received {
             Ok(saved) => saved,
             Err(reason) => {
                 let failed = Envelope::FileComplete {
@@ -526,6 +565,143 @@ impl Connection {
             bytes_done += meta.size;
         }
         Ok(saved)
+    }
+
+    /// Receive a transfer whose sender only reveals the digests once every byte arrived. Each
+    /// file is staged in a `.part` file, so a missing or tampered digest list leaves nothing
+    /// behind.
+    async fn receive_files_streamed(
+        &mut self,
+        files: &[FileMeta],
+        dest_dir: &Path,
+        backup: bool,
+        transfer_id: &str,
+        progress: &TransferProgress,
+    ) -> Result<Vec<PathBuf>, String> {
+        let staged = match self.stage_files(files, dest_dir, progress).await {
+            Ok(staged) => staged,
+            Err(err) => {
+                self.emit_receive_failure(files, progress, &err);
+                return Err(err);
+            }
+        };
+        if let Err(err) = self.verify_streamed_digests(transfer_id, &staged).await {
+            discard_staged(&staged).await;
+            self.emit_receive_failure(files, progress, &err);
+            return Err(err);
+        }
+        let mut saved = Vec::with_capacity(staged.len());
+        for (idx, file) in staged.iter().enumerate() {
+            match commit_one(file, dest_dir, backup).await {
+                Ok(path) => saved.push(path),
+                Err(err) => {
+                    discard_staged(&staged[idx..]).await;
+                    self.emit_receive_failure(files, progress, &err);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(saved)
+    }
+
+    /// Stream every file into a `.part` file without renaming anything into place yet. On any
+    /// failure every `.part` file of the batch is removed.
+    async fn stage_files(
+        &mut self,
+        files: &[FileMeta],
+        dest_dir: &Path,
+        progress: &TransferProgress,
+    ) -> Result<Vec<StagedFile>, String> {
+        remove_abandoned_parts(dest_dir).await;
+        let part_id = format!("{}-{}", std::process::id(), self.state.next_uid());
+        let mut staged = Vec::with_capacity(files.len());
+        let mut bytes_done = 0u64;
+        let mut last_emit = std::time::Instant::now();
+        for (idx, meta) in files.iter().enumerate() {
+            let state = &self.state;
+            let mut received = bytes_done;
+            let result =
+                recv_file_stream_staged(&mut self.tls, dest_dir, &part_id, idx, meta, |chunk| {
+                    received += chunk;
+                    if last_emit.elapsed() >= Duration::from_millis(80)
+                        || received == progress.bytes_total
+                    {
+                        state.emit(NodeEvent::TransferUpdated(TransferProgress {
+                            current_file: meta.rel_path.clone(),
+                            files_done: progress.files_done + idx,
+                            bytes_done: received,
+                            file_bytes_done: received - bytes_done,
+                            file_bytes_total: meta.size,
+                            ..progress.clone()
+                        }));
+                        last_emit = std::time::Instant::now();
+                    }
+                })
+                .await;
+            match result {
+                Ok(file) => staged.push(file),
+                Err(err) => {
+                    discard_staged(&staged).await;
+                    return Err(err);
+                }
+            }
+            bytes_done += meta.size;
+        }
+        Ok(staged)
+    }
+
+    /// Read the `FileDigests` envelope that follows the file bytes and compare it with the
+    /// digests computed while receiving.
+    async fn verify_streamed_digests(
+        &mut self,
+        transfer_id: &str,
+        staged: &[StagedFile],
+    ) -> Result<(), String> {
+        let next = tokio::time::timeout(
+            DIGEST_TIMEOUT,
+            read_envelope_up_to(&mut self.tls, crate::MAX_TRUSTED_ENVELOPE_BYTES),
+        )
+        .await
+        .map_err(|_| "timed out waiting for the file digests".to_string())??;
+        let Envelope::FileDigests {
+            transfer_id: confirmed_for,
+            hashes,
+        } = next
+        else {
+            return Err("the sender did not confirm the file contents".to_string());
+        };
+        if confirmed_for != transfer_id {
+            return Err("the sender confirmed a different transfer".to_string());
+        }
+        if hashes.len() != staged.len() {
+            return Err(format!(
+                "the sender confirmed {} of {} files",
+                hashes.len(),
+                staged.len()
+            ));
+        }
+        for (file, expected) in staged.iter().zip(&hashes) {
+            if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("invalid SHA-256 for {}", file.rel_path));
+            }
+            if !file.sha256.eq_ignore_ascii_case(expected) {
+                return Err(format!(
+                    "SHA-256 mismatch for {}: expected {expected}, got {}",
+                    file.rel_path, file.sha256
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_receive_failure(&self, files: &[FileMeta], progress: &TransferProgress, err: &str) {
+        self.state
+            .emit(NodeEvent::TransferUpdated(TransferProgress {
+                current_file: files.last().map(|f| f.rel_path.clone()).unwrap_or_default(),
+                finished: true,
+                error: Some(err.to_string()),
+                ..progress.clone()
+            }));
     }
 
     async fn on_clipboard_push(

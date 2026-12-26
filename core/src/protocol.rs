@@ -75,11 +75,23 @@ pub enum Envelope {
         backup: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         batch: Option<Batch>,
+        /// The sender will stream the file contents first and only then reveal the digests, so
+        /// every file is read from disk exactly once. Older peers ignore this field.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        streamed_hashes: bool,
     },
     FileAccept {
         transfer_id: String,
         accepted: bool,
         reason: Option<String>,
+        /// The receiver agreed to verify the digests that follow the file bytes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        streamed_hashes: bool,
+    },
+    /// Sent after the file bytes when `streamed_hashes` was negotiated, in the order of the offer.
+    FileDigests {
+        transfer_id: String,
+        hashes: Vec<String>,
     },
     FileComplete {
         transfer_id: String,
@@ -183,8 +195,25 @@ pub async fn send_file_stream<W, F>(
     writer: &mut W,
     path: &Path,
     expected_size: u64,
-    mut on_chunk: F,
+    on_chunk: F,
 ) -> Result<(), String>
+where
+    W: AsyncWrite + Unpin,
+    F: FnMut(u64),
+{
+    send_file_stream_hashing(writer, path, expected_size, on_chunk)
+        .await
+        .map(|_| ())
+}
+
+/// Stream `expected_size` bytes of `path` to `writer` while hashing them, so the file is read
+/// from disk only once. Returns the lowercase hex SHA-256 digest of the bytes that were sent.
+pub async fn send_file_stream_hashing<W, F>(
+    writer: &mut W,
+    path: &Path,
+    expected_size: u64,
+    mut on_chunk: F,
+) -> Result<String, String>
 where
     W: AsyncWrite + Unpin,
     F: FnMut(u64),
@@ -193,6 +222,7 @@ where
         .await
         .map_err(|e| format!("open {}: {e}", path.display()))?
         .take(expected_size);
+    let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut sent = 0u64;
     loop {
@@ -207,6 +237,7 @@ where
             .await
             .map_err(|_| "peer stopped receiving".to_string())?
             .map_err(|e| format!("send chunk: {e}"))?;
+        hasher.update(&buf[..n]);
         sent += n as u64;
         on_chunk(n as u64);
     }
@@ -220,7 +251,7 @@ where
             path.display()
         ));
     }
-    Ok(())
+    Ok(bytes_to_hex(&hasher.finalize()))
 }
 
 pub async fn remove_abandoned_parts(download_dir: &Path) {
@@ -249,8 +280,48 @@ pub async fn recv_file_stream<R, F>(
     part_id: &str,
     index: usize,
     meta: &FileMeta,
-    mut on_chunk: F,
+    on_chunk: F,
 ) -> Result<PathBuf, String>
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(u64),
+{
+    let staged =
+        recv_file_stream_staged(reader, download_dir, part_id, index, meta, on_chunk).await?;
+    if !staged.sha256.eq_ignore_ascii_case(&meta.sha256) {
+        let _ = tokio::fs::remove_file(&staged.part_path).await;
+        return Err(format!(
+            "SHA-256 mismatch for {}: expected {}, got {}",
+            meta.rel_path, meta.sha256, staged.sha256
+        ));
+    }
+    let saved = commit_staged_file(&staged, download_dir).await;
+    if saved.is_err() {
+        let _ = tokio::fs::remove_file(&staged.part_path).await;
+    }
+    saved
+}
+
+/// A file that was received into a `.part` file but not yet moved into place.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedFile {
+    pub part_path: PathBuf,
+    pub rel_path: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+/// Receive `meta.size` bytes into a `.part` file, hashing them on the way and syncing the file
+/// to disk. Nothing is renamed or moved into place yet: the caller decides once every file of
+/// the transfer has been verified.
+pub async fn recv_file_stream_staged<R, F>(
+    reader: &mut R,
+    download_dir: &Path,
+    part_id: &str,
+    index: usize,
+    meta: &FileMeta,
+    mut on_chunk: F,
+) -> Result<StagedFile, String>
 where
     R: AsyncRead + Unpin,
     F: FnMut(u64),
@@ -299,6 +370,9 @@ where
         file.flush()
             .await
             .map_err(|e| format!("flush temp file: {e}"))?;
+        file.sync_all()
+            .await
+            .map_err(|e| format!("flush temp file: {e}"))?;
         Ok(())
     }
     .await;
@@ -310,18 +384,25 @@ where
         return Err(err);
     }
 
-    let got_sha = bytes_to_hex(&hasher.finalize());
-    if !got_sha.eq_ignore_ascii_case(&meta.sha256) {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(format!(
-            "SHA-256 mismatch for {}: expected {}, got {got_sha}",
-            meta.rel_path, meta.sha256
-        ));
-    }
+    Ok(StagedFile {
+        part_path,
+        rel_path: rel.to_string_lossy().into_owned(),
+        sha256: bytes_to_hex(&hasher.finalize()),
+        size: meta.size,
+    })
+}
 
-    let saved = move_into_place(&part_path, download_dir, &rel).await;
+/// Move a verified `.part` file into its final destination, applying the same name, backup and
+/// own-folder safety rules as a direct receive.
+pub async fn commit_staged_file(
+    staged: &StagedFile,
+    download_dir: &Path,
+) -> Result<PathBuf, String> {
+    let rel = sanitize_rel_path(&staged.rel_path)
+        .ok_or_else(|| format!("rejected unsafe path: {}", staged.rel_path))?;
+    let saved = move_into_place(&staged.part_path, download_dir, &rel).await;
     if saved.is_err() {
-        let _ = tokio::fs::remove_file(&part_path).await;
+        let _ = tokio::fs::remove_file(&staged.part_path).await;
     }
     saved
 }

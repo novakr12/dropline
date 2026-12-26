@@ -168,6 +168,7 @@ fn envelope_vectors() -> Vec<(&'static str, Envelope)> {
                 total_bytes: 12,
                 backup: false,
                 batch: None,
+                streamed_hashes: false,
             },
         ),
         (
@@ -178,6 +179,18 @@ fn envelope_vectors() -> Vec<(&'static str, Envelope)> {
                 total_bytes: 4096,
                 backup: true,
                 batch: Some(batch(2, 5)),
+                streamed_hashes: false,
+            },
+        ),
+        (
+            r#"{"type":"file_offer","transfer_id":"tx-003","files":[{"rel_path":"docs/readme.txt","size":12,"sha256":""}],"total_bytes":12,"streamed_hashes":true}"#,
+            Envelope::FileOffer {
+                transfer_id: "tx-003".to_string(),
+                files: vec![file_meta("docs/readme.txt", 12, "")],
+                total_bytes: 12,
+                backup: false,
+                batch: None,
+                streamed_hashes: true,
             },
         ),
         (
@@ -186,6 +199,25 @@ fn envelope_vectors() -> Vec<(&'static str, Envelope)> {
                 transfer_id: "tx-001".to_string(),
                 accepted: true,
                 reason: None,
+                streamed_hashes: false,
+            },
+        ),
+        (
+            r#"{"type":"file_accept","transfer_id":"tx-003","accepted":true,"reason":null,"streamed_hashes":true}"#,
+            Envelope::FileAccept {
+                transfer_id: "tx-003".to_string(),
+                accepted: true,
+                reason: None,
+                streamed_hashes: true,
+            },
+        ),
+        (
+            r#"{"type":"file_digests","transfer_id":"tx-001","hashes":["2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"]}"#,
+            Envelope::FileDigests {
+                transfer_id: "tx-001".to_string(),
+                hashes: vec![
+                    "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824".to_string(),
+                ],
             },
         ),
         (

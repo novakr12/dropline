@@ -171,6 +171,7 @@ async fn cut_connection_leaves_nothing_behind_and_is_reported() {
         total_bytes: bytes.len() as u64,
         backup: false,
         batch: None,
+        streamed_hashes: false,
     };
     write_envelope(&mut tls, &offer).await.unwrap();
     let reply = read_envelope(&mut tls).await.unwrap();
@@ -244,6 +245,7 @@ async fn transfers_with_the_same_id_do_not_share_a_temporary_file() {
             total_bytes: bytes.len() as u64,
             backup: false,
             batch: None,
+            streamed_hashes: false,
         };
         write_envelope(&mut tls, &offer).await.unwrap();
         let reply = read_envelope(&mut tls).await.unwrap();
@@ -598,6 +600,7 @@ async fn back_up_batch(
         total_bytes: bytes.len() as u64,
         backup: true,
         batch,
+        streamed_hashes: false,
     };
     write_envelope(&mut tls, &offer).await.unwrap();
     let reply = read_envelope(&mut tls).await.unwrap();
@@ -982,4 +985,84 @@ async fn a_transfer_reports_the_whole_and_the_current_file() {
         assert_eq!(progress.bytes_done, before + progress.file_bytes_done);
         assert_eq!(progress.file_bytes_total, 512 * 1024);
     }
+}
+
+#[tokio::test]
+async fn tampered_streamed_digests_are_rejected_and_leave_no_files_behind() {
+    let (sender, receiver) = paired("tampered").await;
+    let payload: &[u8] = b"top secret payload";
+    let (_, mut tls, _) = sender.node.connect_verified(&receiver.fp()).await.unwrap();
+    let offer = Envelope::FileOffer {
+        transfer_id: "tampered".to_string(),
+        files: vec![FileMeta {
+            rel_path: "secret.bin".to_string(),
+            size: payload.len() as u64,
+            sha256: String::new(),
+        }],
+        total_bytes: payload.len() as u64,
+        backup: false,
+        batch: None,
+        streamed_hashes: true,
+    };
+    write_envelope(&mut tls, &offer).await.unwrap();
+    let reply = read_envelope(&mut tls).await.unwrap();
+    let Envelope::FileAccept {
+        accepted: true,
+        streamed_hashes: true,
+        ..
+    } = reply
+    else {
+        panic!("the streamed offer was not accepted: {reply:?}");
+    };
+    tls.write_all(payload).await.unwrap();
+    tls.flush().await.unwrap();
+    let digests = Envelope::FileDigests {
+        transfer_id: "tampered".to_string(),
+        hashes: vec!["0".repeat(64)],
+    };
+    write_envelope(&mut tls, &digests).await.unwrap();
+    let done = read_envelope(&mut tls).await.unwrap();
+
+    let Envelope::FileComplete {
+        ok: false,
+        saved_paths,
+        ..
+    } = done
+    else {
+        panic!("tampered digests were accepted: {done:?}");
+    };
+    assert!(saved_paths.is_empty(), "{saved_paths:?}");
+    assert_eq!(names_in(&receiver.downloads()), [""; 0]);
+}
+
+#[tokio::test]
+async fn legacy_offer_without_streamed_hashes_is_still_accepted() {
+    let (sender, receiver) = paired("legacy").await;
+    let payload: &[u8] = b"hello legacy";
+    let (_, mut tls, _) = sender.node.connect_verified(&receiver.fp()).await.unwrap();
+    let offer = Envelope::FileOffer {
+        transfer_id: "legacy".to_string(),
+        files: vec![meta("legacy.txt", payload)],
+        total_bytes: payload.len() as u64,
+        backup: false,
+        batch: None,
+        streamed_hashes: false,
+    };
+    write_envelope(&mut tls, &offer).await.unwrap();
+    let reply = read_envelope(&mut tls).await.unwrap();
+    let Envelope::FileAccept {
+        accepted: true,
+        streamed_hashes: false,
+        ..
+    } = reply
+    else {
+        panic!("the legacy offer was not accepted as before: {reply:?}");
+    };
+    tls.write_all(payload).await.unwrap();
+    tls.flush().await.unwrap();
+    let done = read_envelope(&mut tls).await.unwrap();
+
+    assert!(matches!(done, Envelope::FileComplete { ok: true, .. }));
+    let saved = std::fs::read(receiver.downloads().join("legacy.txt")).unwrap();
+    assert_eq!(saved, payload);
 }
