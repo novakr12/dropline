@@ -1,4 +1,4 @@
-use super::{NodeEvent, PendingKind, PendingRequest, SharedState};
+use super::{ApprovalOutcome, NodeEvent, PendingKind, PendingRequest, SharedState};
 use crate::clipboard::{ClipboardPayload, write_clipboard_async};
 use crate::config::{Config, TrustedPeer};
 use crate::identity::{pair_commitment, random_nonce, sas_code};
@@ -90,6 +90,15 @@ pub(crate) async fn run_accept_loop(
                 }
             }
         }
+    }
+}
+
+/// Why a request was turned down, as told to the peer that asked.
+fn refusal_reason(outcome: ApprovalOutcome, declined: &'static str) -> Option<&'static str> {
+    match outcome {
+        ApprovalOutcome::Approved => None,
+        ApprovalOutcome::Declined => Some(declined),
+        ApprovalOutcome::Refused => Some("too many requests are already waiting for approval"),
     }
 }
 
@@ -311,8 +320,8 @@ impl Connection {
             return Err("pairing commitment mismatch".to_string());
         }
         let code = sas_code(&self.peer_fp, our_fp, &peer_nonce, &nonce);
-        let accepted = if self.trusted.is_some() {
-            true
+        let approval = if self.trusted.is_some() {
+            ApprovalOutcome::Approved
         } else {
             self.state
                 .request_user_approval(PendingRequest {
@@ -325,6 +334,7 @@ impl Connection {
                 })
                 .await
         };
+        let accepted = approval.is_approved();
         let cfg = self.state.config.read().await.clone();
         if accepted {
             let mut peer = TrustedPeer {
@@ -354,7 +364,7 @@ impl Connection {
             self.state
                 .emit(NodeEvent::PeersUpdated(self.state.merged_peers().await));
         }
-        let reason = (!accepted).then_some("pairing declined");
+        let reason = refusal_reason(approval, "pairing declined");
         let reply = pair_response(&self.state, accepted, reason).await;
         write_envelope(&mut self.tls, &reply).await?;
         Ok(())
@@ -393,7 +403,7 @@ impl Connection {
         } else if self.auto_accepts(&cfg) {
             None
         } else {
-            let approved = self
+            let approval = self
                 .state
                 .request_user_approval(PendingRequest {
                     id: self.state.next_uid(),
@@ -408,7 +418,7 @@ impl Connection {
                     },
                 })
                 .await;
-            (!approved).then_some("declined")
+            refusal_reason(approval, "declined")
         };
         let answer = Envelope::FileAccept {
             transfer_id: transfer_id.clone(),

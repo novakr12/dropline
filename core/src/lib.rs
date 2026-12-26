@@ -1,6 +1,8 @@
 pub mod clipboard;
 pub mod config;
 pub mod discovery;
+#[cfg(test)]
+mod fuzz_tests;
 pub mod identity;
 pub mod node;
 pub mod notify;
@@ -378,6 +380,24 @@ pub fn detect_local_ipv4() -> Option<String> {
     select_best_lan_ipv4(candidates)
 }
 
+/// Windows device names (`CON`, `NUL`, `COM1`, ...) that silently redirect a file to a device.
+/// Checked everywhere, not just on Windows, so a path accepted by a Linux sender can never turn
+/// into a device write once it lands on a Windows receiver.
+fn is_reserved_windows_name(segment: &str) -> bool {
+    let stem = segment.split('.').next().unwrap_or_default().trim_end();
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let Some(rest) = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"))
+    else {
+        return false;
+    };
+    matches!(rest, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
+}
+
 /// Sanitize a relative file path received from a peer to prevent path traversal.
 pub fn sanitize_rel_path(raw: &str) -> Option<PathBuf> {
     if raw.is_empty() || raw.contains('\0') {
@@ -389,16 +409,23 @@ pub fn sanitize_rel_path(raw: &str) -> Option<PathBuf> {
     }
     let mut clean = PathBuf::new();
     for part in normalized.split('/') {
-        if part.is_empty() || part == "." {
+        if part.is_empty() {
             continue;
         }
-        if part == ".." {
+        // Windows drops trailing dots and spaces from a name, so `..`, `...` and `"   "` would all
+        // collapse into something else after the transfer. Trim them on both ends of the wire and
+        // refuse a segment that leaves nothing behind.
+        let part = part.trim_end_matches([' ', '.']);
+        if part.is_empty() || part == "." || part == ".." {
             return None;
         }
         let part = part.replace(
             |c: char| c == ':' || (cfg!(windows) && "<>\"|?*".contains(c)),
             "_",
         );
+        if is_reserved_windows_name(&part) {
+            return None;
+        }
         let path = Path::new(&part);
         let mut comps = path.components();
         match (comps.next(), comps.next()) {

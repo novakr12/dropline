@@ -210,7 +210,8 @@ impl DroplineNode {
                     sas_code: code.clone(),
                     kind: PendingKind::ConfirmPair,
                 })
-                .await;
+                .await
+                .is_approved();
             if !confirmed {
                 return Err("pairing cancelled: code not confirmed".to_string());
             }

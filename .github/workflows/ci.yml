@@ -5,6 +5,8 @@ on:
     branches: ["**"]
   pull_request:
   workflow_call:
+  schedule:
+    - cron: "0 6 * * 1"
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -45,6 +47,18 @@ jobs:
         run: |
           bash packaging/deb/check-start.sh dist/linux/*.deb Dropline dropline
           rm -rf dist/linux
+
+  audit:
+    name: Dependency security audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
   metadata:
     name: Desktop file, scripts and version consistency

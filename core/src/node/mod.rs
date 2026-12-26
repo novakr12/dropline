@@ -33,6 +33,10 @@ use tokio_rustls::client::TlsStream;
 const STOP_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_INBOUND_CONNECTIONS: usize = 32;
+/// Hard cap on approval prompts that may wait for the user at once, and the per-device cap on top
+/// of it. Untrusted peers can open as many connections as they like, so without a cap a flood of
+/// pairing or file offers would bury the real prompt.
+const MAX_PENDING_APPROVALS: usize = 4;
 
 #[derive(Debug, Clone)]
 pub enum PendingKind {
@@ -53,6 +57,23 @@ pub struct PendingRequest {
     pub peer_fp: String,
     pub sas_code: String,
     pub kind: PendingKind,
+}
+
+/// What became of a prompt asking the user to approve an incoming request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ApprovalOutcome {
+    /// The user said yes.
+    Approved,
+    /// The user said no, or the prompt timed out.
+    Declined,
+    /// The prompt was never shown: the queue is full or this device already has one open.
+    Refused,
+}
+
+impl ApprovalOutcome {
+    pub(crate) fn is_approved(self) -> bool {
+        matches!(self, Self::Approved)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,7 +113,8 @@ pub(crate) struct SharedState {
     pub peers: RwLock<PeerStore>,
     pub discovered: RwLock<HashMap<String, DiscoveredPeer>>,
     pub tailscale_self: RwLock<Option<TailscaleSelf>>,
-    pub pending: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
+    /// Outstanding prompts, keyed by request id, each remembering the device that asked for it.
+    pub pending: Mutex<HashMap<u64, (String, oneshot::Sender<bool>)>>,
     pub clipboard_guard: Mutex<ClipboardGuard>,
     pub conn_semaphore: Arc<Semaphore>,
     has_window: AtomicBool,
@@ -293,10 +315,22 @@ impl SharedState {
         }
     }
 
-    pub(crate) async fn request_user_approval(&self, req: PendingRequest) -> bool {
+    /// Show `req` to the user and wait for an answer. Overlapping prompts from the same device are
+    /// merged into the one that is already on screen, and the total number of prompts is capped, so
+    /// a peer that keeps asking can never bury the request the user is actually looking at.
+    pub(crate) async fn request_user_approval(&self, req: PendingRequest) -> ApprovalOutcome {
         let id = req.id;
+        let peer_fp = req.peer_fp.to_ascii_lowercase();
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        {
+            let mut pending = self.pending.lock().await;
+            if pending.len() >= MAX_PENDING_APPROVALS
+                || pending.values().any(|(fp, _)| *fp == peer_fp)
+            {
+                return ApprovalOutcome::Refused;
+            }
+            pending.insert(id, (peer_fp, tx));
+        }
         self.emit(NodeEvent::IncomingRequest(req));
         let approved = tokio::time::timeout(Duration::from_secs(60), rx)
             .await
@@ -305,7 +339,11 @@ impl SharedState {
             .unwrap_or(false);
         self.pending.lock().await.remove(&id);
         self.emit(NodeEvent::RequestResolved(id));
-        approved
+        if approved {
+            ApprovalOutcome::Approved
+        } else {
+            ApprovalOutcome::Declined
+        }
     }
 }
 
@@ -465,7 +503,7 @@ impl DroplineNode {
     }
 
     pub async fn respond_request(&self, id: u64, accept: bool) {
-        if let Some(tx) = self.inner.pending.lock().await.remove(&id) {
+        if let Some((_, tx)) = self.inner.pending.lock().await.remove(&id) {
             let _ = tx.send(accept);
         }
     }

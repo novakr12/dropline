@@ -147,3 +147,113 @@ Notes:
   patch stays reviewable against upstream.
 - Do not edit `Cargo.toml` (the normalized manifest) by hand — replace it with the pristine file
   from the new `.crate` archive so it keeps matching what Cargo would generate.
+
+## Upstream PR template
+
+The patch is self-contained and API-neutral, so it is worth offering upstream. Everything below
+applies to a stock `iced_tiny_skia 0.14.1` tree (in the `iced` monorepo the file is
+`tiny-skia/src/window/compositor.rs`): `git apply` the diff, run `cargo fmt` / `cargo clippy` /
+`cargo test`, and open the PR with the title and body below.
+
+### PR title
+
+```text
+tiny_skia: coalesce large damage regions into a single rectangle
+```
+
+### PR body
+
+```markdown
+### What
+
+`present` rasterizes every rectangle it gets back from `damage::diff` / `damage::group` on its own.
+For a repaint that touches much of the window — a theme switch, a full-window redraw, a resize,
+video-like content — that list can still contain many overlapping rectangles, and rasterizing them
+one by one costs noticeably more than one blit of their union (most visible on software rendering,
+which is exactly where `tiny-skia` is used).
+
+### Change
+
+- New private helper `merge_large(damage: Vec<Rectangle>, window: Size) -> Vec<Rectangle>`: returns
+  the damage list untouched unless there is more than one rectangle *and* the summed damaged area
+  exceeds 35% of the window area, in which case it folds the list into a single union rectangle.
+- The `damage::group(..)` result in `present` is passed through it.
+- A unit test covering both branches.
+
+### Behaviour and compatibility
+
+- No public API change: the helper is private and the crate's exports are untouched.
+- Small repaints are bit-identical: below the threshold the exact same rectangle list reaches the
+  renderer. Above it the replacement rectangle is a strict superset (union) of the rectangles it
+  replaces, so nothing that needs repainting is skipped — the frame just does one full-size blit
+  instead of N partial ones.
+- Cost is one `O(n)` pass and fold over the damage list, negligible next to rasterization.
+- The 35% threshold is a heuristic tuned on an iced 0.14 desktop app, where theme switches and
+  resizes dominate the worst frames. Happy to change the number, or to move the coalescing into
+  `damage::group` if you would rather have it there.
+```
+
+### Diff
+
+```diff
+--- a/tiny-skia/src/window/compositor.rs
++++ b/tiny-skia/src/window/compositor.rs
+@@ -194,7 +194,10 @@ pub fn present(
+         surface.layer_stack.push_front(renderer.layers().to_vec());
+         surface.background_color = background_color;
+ 
+-        let damage = damage::group(damage, Rectangle::with_size(viewport.logical_size()));
++        let damage = merge_large(
++            damage::group(damage, Rectangle::with_size(viewport.logical_size())),
++            viewport.logical_size(),
++        );
+ 
+         let mut pixels = tiny_skia::PixmapMut::from_bytes(
+             bytemuck::cast_slice_mut(&mut buffer),
+@@ -263,3 +266,34 @@ pub fn screenshot(
+         },
+     )
+ }
++
++fn merge_large(damage: Vec<Rectangle>, window: Size) -> Vec<Rectangle> {
++    let area: f32 = damage.iter().map(|r| r.width * r.height).sum();
++    match damage.split_first() {
++        Some((first, rest)) if !rest.is_empty() && area > window.width * window.height * 0.35 => {
++            vec![rest.iter().fold(*first, |all, r| all.union(r))]
++        }
++        _ => damage,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::core::Point;
++
++    #[test]
++    fn merges_only_repaints_that_cover_much_of_the_window() {
++        let window = Size::new(100.0, 100.0);
++        let small = vec![Rectangle::new(Point::ORIGIN, Size::new(10.0, 10.0)); 3];
++        assert_eq!(merge_large(small.clone(), window), small);
++        let big = vec![
++            Rectangle::new(Point::ORIGIN, Size::new(60.0, 40.0)),
++            Rectangle::new(Point::new(20.0, 50.0), Size::new(70.0, 30.0)),
++        ];
++        assert_eq!(
++            merge_large(big, window),
++            vec![Rectangle::new(Point::ORIGIN, Size::new(90.0, 80.0))]
++        );
++    }
++}
+```
+
+### Checks before opening the PR
+
+```bash
+cargo fmt -p iced_tiny_skia -- --check
+cargo clippy -p iced_tiny_skia --all-targets -- -D warnings
+cargo test -p iced_tiny_skia
+```
+
+(plus a quick manual check: toggle a full-window theme switch in any `tiny-skia` example and confirm
+the frame time drops on software rendering).
