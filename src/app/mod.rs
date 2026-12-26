@@ -92,7 +92,6 @@ pub enum Message {
         result: Result<String, String>,
     },
     InitLoaded {
-        cfg: Config,
         peers: Vec<DiscoveredPeer>,
         uri: String,
         ts: Option<TailscaleSelf>,
@@ -110,6 +109,7 @@ pub enum Message {
     SetThemeMode(ThemeMode),
     SetAccent(String),
     SaveSettings,
+    ConfigSaved(Result<bool, String>),
     CheckForUpdates,
     UpdateChecked(UpdateCheck),
     NewVersionFound(Option<String>),
@@ -164,6 +164,10 @@ pub struct DroplineApp {
     drop_batch: DropBatch,
     pub(super) toast: Option<(String, bool)>,
     pub(super) cfg: Config,
+    saved_cfg: Config,
+    saving_cfg: Option<Config>,
+    save_notice: Option<&'static str>,
+    pub(super) device_name_input: String,
     pub(super) port_input: String,
     pub(super) download_dir_input: String,
     pub(super) photo_dir_input: String,
@@ -174,6 +178,7 @@ pub struct DroplineApp {
 
 impl DroplineApp {
     pub fn boot(node: DroplineNode, initial_cfg: Config, hidden: bool) -> (Self, Task<Message>) {
+        let device_name_input = initial_cfg.device_name.clone();
         let port_input = initial_cfg.port.to_string();
         let download_dir_input = initial_cfg.download_dir.to_string_lossy().into_owned();
         let photo_dir_input = photo_dir_text(&initial_cfg);
@@ -202,7 +207,11 @@ impl DroplineApp {
             drag_active: false,
             drop_batch: DropBatch::default(),
             toast: None,
+            saved_cfg: initial_cfg.clone(),
+            saving_cfg: None,
+            save_notice: None,
             cfg: initial_cfg,
+            device_name_input,
             port_input,
             download_dir_input,
             photo_dir_input,
@@ -213,18 +222,12 @@ impl DroplineApp {
 
         let init = Task::perform(
             async move {
-                let cfg = node.config().await;
                 let peers = node.list_peers().await;
                 let uri = node.pairing_uri().await;
                 let ts = node.tailscale_self().await;
-                (cfg, peers, uri, ts)
+                (peers, uri, ts)
             },
-            |(cfg, peers, uri, ts)| Message::InitLoaded {
-                cfg,
-                peers,
-                uri,
-                ts,
-            },
+            |(peers, uri, ts)| Message::InitLoaded { peers, uri, ts },
         );
 
         if hidden {
@@ -316,12 +319,7 @@ impl DroplineApp {
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
-            Message::InitLoaded {
-                cfg,
-                peers,
-                uri,
-                ts,
-            } => self.on_init_loaded(cfg, peers, uri, ts),
+            Message::InitLoaded { peers, uri, ts } => self.on_init_loaded(peers, uri, ts),
             Message::PairingUriUpdated(uri) => {
                 self.set_pairing_uri(uri);
                 Task::none()
@@ -387,7 +385,7 @@ impl DroplineApp {
             Message::DownloadDirPicked(Some(dir)) => {
                 self.download_dir_input = dir.to_string_lossy().into_owned();
                 self.cfg.download_dir = dir;
-                self.save_config_task("Download folder updated")
+                self.save_config(Some("Download folder updated"))
             }
             Message::PickPhotoDir => {
                 let initial = self
@@ -400,7 +398,7 @@ impl DroplineApp {
             Message::PhotoDirPicked(Some(dir)) => {
                 self.photo_dir_input = dir.to_string_lossy().into_owned();
                 self.cfg.photo_dir = Some(dir);
-                self.save_config_task("Photo backup folder updated")
+                self.save_config(Some("Photo backup folder updated"))
             }
             Message::DownloadDirPicked(None) | Message::PhotoDirPicked(None) => Task::none(),
             Message::SendClipboard(fp) => self.on_send_clipboard(fp),
@@ -455,7 +453,7 @@ impl DroplineApp {
                 self.update(Message::ActionDone(result))
             }
             Message::SetDeviceName(v) => {
-                self.cfg.device_name = v;
+                self.device_name_input = v;
                 Task::none()
             }
             Message::SetPort(v) => {
@@ -472,35 +470,36 @@ impl DroplineApp {
             }
             Message::ToggleAutoAccept(v) => {
                 self.cfg.auto_accept_paired = v;
-                Task::none()
+                self.save_config(None)
             }
             Message::ToggleSyncClipboard(v) => {
                 self.cfg.sync_clipboard = v;
-                Task::none()
+                self.save_config(None)
             }
             Message::ToggleSyncImagesTs(v) => {
                 self.cfg.sync_clipboard_images_over_tailscale = v;
-                Task::none()
+                self.save_config(None)
             }
             Message::ToggleNotifications(v) => {
                 self.cfg.notifications = v;
-                Task::none()
+                self.save_config(None)
             }
             Message::ToggleUpdateCheck(v) => {
                 self.cfg.check_for_updates = v;
-                Task::none()
+                self.save_config(None)
             }
             Message::SetThemeMode(mode) => {
                 self.cfg.theme = mode;
                 self.refresh_theme_cache();
-                Task::none()
+                self.save_config(None)
             }
             Message::SetAccent(hex) => {
                 self.cfg.accent_hex = hex;
                 self.refresh_theme_cache();
-                Task::none()
+                self.save_config(None)
             }
             Message::SaveSettings => self.on_save_settings(),
+            Message::ConfigSaved(result) => self.on_config_saved(result),
             Message::CheckForUpdates => {
                 self.update_check = UpdateCheck::Checking;
                 Task::perform(
@@ -528,21 +527,48 @@ impl DroplineApp {
         }
     }
 
-    fn save_config_task(&self, done: &'static str) -> Task<Message> {
+    fn save_config(&mut self, notice: Option<&'static str>) -> Task<Message> {
+        self.save_notice = notice.or(self.save_notice);
+        if self.saving_cfg.is_some() {
+            return Task::none();
+        }
         let cfg = self.cfg.clone();
+        self.saving_cfg = Some(cfg.clone());
         let node = self.node.clone();
         Task::perform(
-            async move {
-                Ok(if node.update_config(cfg).await? {
-                    format!(
-                        "{done} (quit Dropline from the tray and start it again to apply the port change)"
-                    )
-                } else {
-                    done.to_string()
-                })
-            },
-            Message::ActionDone,
+            tokio::spawn(async move { node.update_config(cfg).await }),
+            |r| Message::ConfigSaved(r.unwrap_or_else(|e| Err(e.to_string()))),
         )
+    }
+
+    fn on_config_saved(&mut self, result: Result<bool, String>) -> Task<Message> {
+        let Some(sent) = self.saving_cfg.take() else {
+            return Task::none();
+        };
+        let changed_since = self.cfg != sent;
+        if result.is_ok() {
+            self.saved_cfg = sent;
+        }
+        if changed_since {
+            return self.save_config(None);
+        }
+        let notice = self.save_notice.take();
+        match (result, notice) {
+            (Ok(true), Some(done)) => self.set_toast(
+                format!(
+                    "{done} (quit Dropline from the tray and start it again to apply the port change)"
+                ),
+                false,
+            ),
+            (Ok(false), Some(done)) => self.set_toast(done, false),
+            (Ok(_), None) => {}
+            (Err(err), _) => {
+                self.cfg = self.saved_cfg.clone();
+                self.refresh_theme_cache();
+                self.set_toast(err, true);
+            }
+        }
+        Task::none()
     }
 
     fn send_files_task(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
@@ -769,6 +795,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    async fn wait_until_saved(app: &DroplineApp, node: &DroplineNode) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if node.config().await == app.cfg {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the config was not written within 10 seconds"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     #[tokio::test]
     async fn picked_files_go_to_the_device_that_was_shown() {
         let (mut app, node, dir) = hidden_app("pick").await;
@@ -957,5 +997,114 @@ mod tests {
             choose_peer(&[peer("mine", true, true)], Some("gone"), true).as_deref(),
             Some("mine")
         );
+    }
+
+    #[tokio::test]
+    async fn each_switch_is_saved_at_once_without_a_message() {
+        let (mut app, node, dir) = hidden_app("switches").await;
+
+        for message in [
+            Message::ToggleAutoAccept(false),
+            Message::ToggleSyncClipboard(false),
+            Message::ToggleSyncImagesTs(true),
+            Message::ToggleNotifications(false),
+            Message::ToggleUpdateCheck(false),
+            Message::SetThemeMode(ThemeMode::Light),
+            Message::SetAccent("#3B82F6".into()),
+        ] {
+            let before = app.cfg.clone();
+            let task = app.update(message);
+            assert_eq!(task.units(), 1);
+            assert_ne!(app.cfg, before);
+            wait_until_saved(&app, &node).await;
+            let _ = app.update(Message::ConfigSaved(Ok(false)));
+            assert_eq!(app.toast, None);
+        }
+
+        assert_eq!(dropline_core::config::load_config_from(&dir), app.cfg);
+        clean_up(&node, dir);
+    }
+
+    #[tokio::test]
+    async fn the_last_click_wins_and_later_clicks_wait_for_the_first_save() {
+        let (mut app, node, dir) = hidden_app("last-click").await;
+
+        assert_eq!(app.update(Message::ToggleSyncClipboard(false)).units(), 1);
+        assert_eq!(app.update(Message::ToggleSyncClipboard(true)).units(), 0);
+        assert_eq!(app.update(Message::ToggleNotifications(false)).units(), 0);
+        assert_eq!(app.update(Message::ToggleSyncClipboard(false)).units(), 0);
+        assert_eq!(app.update(Message::ToggleSyncClipboard(true)).units(), 0);
+
+        let task = app.update(Message::ConfigSaved(Ok(false)));
+        assert_eq!(task.units(), 1);
+        wait_until_saved(&app, &node).await;
+        assert_eq!(app.update(Message::ConfigSaved(Ok(false))).units(), 0);
+
+        let saved = node.config().await;
+        assert!(saved.sync_clipboard);
+        assert!(!saved.notifications);
+        assert_eq!(dropline_core::config::load_config_from(&dir), app.cfg);
+        clean_up(&node, dir);
+    }
+
+    #[tokio::test]
+    async fn a_half_typed_name_is_only_saved_by_the_save_button() {
+        let (mut app, node, dir) = hidden_app("typed-name").await;
+        let before_name = app.cfg.device_name.clone();
+        let before_port = app.cfg.port;
+
+        let _ = app.update(Message::SetDeviceName("Off".into()));
+        let _ = app.update(Message::SetPort("50".into()));
+        for message in [
+            Message::ToggleNotifications(false),
+            Message::DownloadDirPicked(Some(dir.join("new"))),
+            Message::PhotoDirPicked(Some(dir.join("photos"))),
+        ] {
+            let _ = app.update(message);
+            wait_until_saved(&app, &node).await;
+            let _ = app.update(Message::ConfigSaved(Ok(false)));
+            let saved = node.config().await;
+            assert_eq!(saved.device_name, before_name);
+            assert_eq!(saved.port, before_port);
+        }
+
+        assert_eq!(app.device_name_input, "Off");
+        let _ = app.update(Message::SetDeviceName("Office".into()));
+        let task = app.update(Message::SaveSettings);
+        assert_eq!(task.units(), 1);
+        wait_until_saved(&app, &node).await;
+        let _ = app.update(Message::ConfigSaved(Ok(true)));
+
+        assert_eq!(node.config().await.device_name, "Office");
+        let (msg, is_error) = app.toast.clone().expect("a toast after saving");
+        assert!(!is_error);
+        assert!(msg.starts_with("Settings saved (quit Dropline"), "{msg}");
+        clean_up(&node, dir);
+    }
+
+    #[tokio::test]
+    async fn a_switch_goes_back_when_it_could_not_be_saved() {
+        let (mut app, node, dir) = hidden_app("save-error").await;
+        std::fs::remove_file(dir.join("config.json")).unwrap();
+        std::fs::create_dir(dir.join("config.json")).unwrap();
+        let before = app.cfg.clone();
+
+        let _ = app.update(Message::SetThemeMode(ThemeMode::Light));
+        let _ = app.update(Message::ToggleSyncClipboard(false));
+        assert_ne!(app.cfg, before);
+
+        let task = app.update(Message::ConfigSaved(Err("disk full".into())));
+        assert_eq!(task.units(), 1);
+        assert_eq!(app.toast, None);
+
+        let _ = app.update(Message::ConfigSaved(Err("disk full".into())));
+        assert_eq!(app.cfg, before);
+        assert_eq!(app.cfg, node.config().await);
+        assert_eq!(app.toast, Some(("disk full".to_string(), true)));
+        assert_eq!(
+            app.cached_palette,
+            theme::resolve_theme(before.theme, &before.accent_hex).1
+        );
+        clean_up(&node, dir);
     }
 }

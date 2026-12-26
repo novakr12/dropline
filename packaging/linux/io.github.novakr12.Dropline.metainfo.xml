@@ -26,6 +26,13 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.18" date="2026-12-26">
+      <description>
+        <ul>
+          <li>Switches, theme and color in Settings apply at once, without pressing Save.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.17" date="2026-12-26">
       <description>
         <ul>

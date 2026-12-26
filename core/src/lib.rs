@@ -7,6 +7,8 @@ pub mod notify;
 pub mod own_folder;
 mod progress_note;
 pub mod protocol;
+#[cfg(test)]
+mod protocol_vectors_tests;
 pub mod tls;
 pub mod updates;
 

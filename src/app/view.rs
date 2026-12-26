@@ -881,7 +881,7 @@ impl DroplineApp {
                 row![
                     column![
                         text("Device Name").size(11).color(palette.muted),
-                        text_input("Device name", &self.cfg.device_name)
+                        text_input("Device name", &self.device_name_input)
                             .size(12)
                             .padding([6, 9])
                             .style(theme::text_input_style(palette))

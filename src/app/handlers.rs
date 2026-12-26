@@ -3,16 +3,10 @@ use super::*;
 impl DroplineApp {
     pub(super) fn on_init_loaded(
         &mut self,
-        cfg: Config,
         peers: Vec<DiscoveredPeer>,
         uri: String,
         ts: Option<TailscaleSelf>,
     ) -> Task<Message> {
-        self.port_input = cfg.port.to_string();
-        self.download_dir_input = cfg.download_dir.to_string_lossy().into_owned();
-        self.photo_dir_input = photo_dir_text(&cfg);
-        self.cfg = cfg;
-        self.refresh_theme_cache();
         self.peers = peers;
         self.tailscale_self = ts;
         self.set_pairing_uri(uri);
@@ -352,12 +346,13 @@ impl DroplineApp {
             }
         };
         self.cfg.port = port;
+        self.cfg.device_name = self.device_name_input.clone();
         let dir = self.download_dir_input.trim();
         if !dir.is_empty() {
             self.cfg.download_dir = PathBuf::from(dir);
         }
         let photo_dir = self.photo_dir_input.trim();
         self.cfg.photo_dir = (!photo_dir.is_empty()).then(|| PathBuf::from(photo_dir));
-        self.save_config_task("Settings saved")
+        self.save_config(Some("Settings saved"))
     }
 }

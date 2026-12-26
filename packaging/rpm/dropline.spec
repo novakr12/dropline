@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.17
+Version:        0.1.18
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -84,6 +84,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.18-1
+- Switches, theme and color in Settings apply at once, without pressing Save
+
 * Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.17-1
 - A pairing address you typed comes back when pairing fails
 - Commands with an empty device name after --to stop with an error instead of picking a device
