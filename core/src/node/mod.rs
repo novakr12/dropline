@@ -492,6 +492,9 @@ impl DroplineNode {
 
     pub async fn find_peer(&self, query: &str) -> Option<DiscoveredPeer> {
         let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return None;
+        }
         let peers = self.inner.merged_peers().await;
         peers
             .into_iter()

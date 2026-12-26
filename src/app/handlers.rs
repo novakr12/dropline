@@ -214,6 +214,7 @@ impl DroplineApp {
         if target.is_empty() {
             return Task::none();
         }
+        let typed = self.manual_pair_input.clone();
         self.manual_pair_input.clear();
         self.active_pair = Some(PairProgress {
             target: target.clone(),
@@ -227,7 +228,10 @@ impl DroplineApp {
                 let (trusted, code) = node.pair_target(&target).await?;
                 Ok(format!("Paired with {} (SAS {code})", trusted.name))
             },
-            Message::ActionDone,
+            move |result| Message::PairSubmitted {
+                typed: typed.clone(),
+                result,
+            },
         )
     }
 

@@ -87,6 +87,10 @@ pub enum Message {
         typed: String,
         result: Result<String, String>,
     },
+    PairSubmitted {
+        typed: String,
+        result: Result<String, String>,
+    },
     InitLoaded {
         cfg: Config,
         peers: Vec<DiscoveredPeer>,
@@ -444,6 +448,12 @@ impl DroplineApp {
                 }
                 self.update(Message::ActionDone(result))
             }
+            Message::PairSubmitted { typed, result } => {
+                if result.is_err() && self.manual_pair_input.is_empty() {
+                    self.manual_pair_input = typed;
+                }
+                self.update(Message::ActionDone(result))
+            }
             Message::SetDeviceName(v) => {
                 self.cfg.device_name = v;
                 Task::none()
@@ -699,6 +709,7 @@ fn photo_dir_text(cfg: &Config) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dropline_core::config::save_config_to;
 
     #[test]
     fn drop_batch_coalesces_dedups_and_ignores_stale_flushes() {
@@ -737,14 +748,30 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn picked_files_go_to_the_device_that_was_shown() {
-        let dir = std::env::temp_dir().join(format!("dropline-pick-{}", std::process::id()));
+    async fn hidden_app(label: &str) -> (DroplineApp, DroplineNode, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("dropline-app-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = Config {
+            download_dir: dir.join("downloads"),
+            ..Config::default()
+        };
+        save_config_to(&dir, &cfg).unwrap();
         let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], 0));
         let node = DroplineNode::start(dir.clone(), Some(loopback), false, false)
             .await
             .unwrap();
-        let (mut app, _) = DroplineApp::boot(node.clone(), Config::default(), true);
+        let (app, _) = DroplineApp::boot(node.clone(), cfg, true);
+        (app, node, dir)
+    }
+
+    fn clean_up(node: &DroplineNode, dir: PathBuf) {
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn picked_files_go_to_the_device_that_was_shown() {
+        let (mut app, node, dir) = hidden_app("pick").await;
         let peers = |online| {
             let list = vec![peer("desktop", true, online), peer("laptop", true, true)];
             Message::Node(NodeEvent::PeersUpdated(list))
@@ -755,8 +782,145 @@ mod tests {
         let _ = app.update(peers(false));
 
         assert_eq!(app.selected_fp.as_deref(), Some("desktop"));
-        node.shutdown();
-        let _ = std::fs::remove_dir_all(dir);
+        clean_up(&node, dir);
+    }
+
+    #[tokio::test]
+    async fn text_that_could_not_be_sent_comes_back_unless_something_new_was_typed() {
+        let (mut app, node, dir) = hidden_app("quick-text").await;
+        app.quick_text = "call mum ".into();
+        app.selected_fp = Some("desktop".into());
+
+        let task = app.update(Message::SendNote);
+        assert_eq!(task.units(), 1);
+        assert_eq!(app.quick_text, "");
+
+        let failed = || Message::QuickSent {
+            typed: "call mum ".into(),
+            result: Err("unreachable".into()),
+        };
+        let _ = app.update(failed());
+        assert_eq!(app.quick_text, "call mum ");
+        assert_eq!(app.toast, Some(("unreachable".to_string(), true)));
+
+        let _ = app.update(Message::QuickTextChanged("newer".into()));
+        let _ = app.update(failed());
+        assert_eq!(app.quick_text, "newer");
+
+        app.quick_text = String::new();
+        let _ = app.update(Message::QuickSent {
+            typed: "newer".into(),
+            result: Ok("Note sent via LAN".into()),
+        });
+        assert_eq!(app.quick_text, "");
+        assert_eq!(app.toast, Some(("Note sent via LAN".to_string(), false)));
+
+        clean_up(&node, dir);
+    }
+
+    #[tokio::test]
+    async fn a_pairing_address_comes_back_when_pairing_fails() {
+        let (mut app, node, dir) = hidden_app("manual-pair").await;
+        app.manual_pair_input = "192.168.1.50:42420".into();
+
+        let _ = app.update(Message::SubmitManualPair);
+        assert_eq!(app.manual_pair_input, "");
+
+        let failed = || Message::PairSubmitted {
+            typed: "192.168.1.50:42420".into(),
+            result: Err("no answer".into()),
+        };
+        let _ = app.update(failed());
+        assert_eq!(app.manual_pair_input, "192.168.1.50:42420");
+
+        app.manual_pair_input = "10.0.0.9".into();
+        let _ = app.update(failed());
+        assert_eq!(app.manual_pair_input, "10.0.0.9");
+
+        app.manual_pair_input = String::new();
+        let _ = app.update(Message::PairSubmitted {
+            typed: "192.168.1.50:42420".into(),
+            result: Ok("Paired".into()),
+        });
+        assert_eq!(app.manual_pair_input, "");
+
+        clean_up(&node, dir);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_port_is_refused_and_nothing_is_saved() {
+        let (mut app, node, dir) = hidden_app("invalid-port").await;
+        let before = app.cfg.clone();
+
+        for port in ["", "0", "65536", "-1", "42 420", "port"] {
+            app.toast = None;
+            let _ = app.update(Message::SetPort(port.into()));
+            let _ = app.update(Message::SetDownloadDir("/elsewhere".into()));
+            let _ = app.update(Message::SetPhotoDir("/photos".into()));
+            let task = app.update(Message::SaveSettings);
+            assert_eq!(task.units(), 0, "{port}");
+            assert_eq!(app.cfg, before, "{port}");
+            assert_eq!(
+                app.toast,
+                Some(("Enter a port between 1 and 65535".to_string(), true)),
+                "{port}"
+            );
+            assert_eq!(app.port_input, port);
+        }
+
+        let _ = app.update(Message::SetPort(" 5000 ".into()));
+        let task = app.update(Message::SaveSettings);
+        assert_eq!(task.units(), 1);
+        assert_eq!(app.cfg.port, 5000);
+        assert_eq!(app.cfg.download_dir, PathBuf::from("/elsewhere"));
+        assert_eq!(app.cfg.photo_dir, Some(PathBuf::from("/photos")));
+
+        clean_up(&node, dir);
+    }
+
+    #[tokio::test]
+    async fn typed_text_stays_when_it_cannot_be_sent() {
+        let (mut app, node, dir) = hidden_app("typed-text").await;
+        app.quick_text = "hello".into();
+
+        for message in [Message::SendNote, Message::SendUrl] {
+            app.toast = None;
+            let task = app.update(message);
+            assert_eq!(task.units(), 0);
+            assert_eq!(app.quick_text, "hello");
+            assert_eq!(
+                app.toast,
+                Some(("Select a paired device first".to_string(), true))
+            );
+        }
+
+        app.selected_fp = Some("desktop".into());
+        for text in ["not a link", "ftp://example.com", "file:///etc/passwd"] {
+            app.quick_text = text.into();
+            app.toast = None;
+            let task = app.update(Message::SendUrl);
+            assert_eq!(task.units(), 0);
+            assert_eq!(app.quick_text, text);
+            assert!(matches!(app.toast, Some((_, true))));
+        }
+
+        app.quick_text = "example.com".into();
+        let task = app.update(Message::SendUrl);
+        assert_eq!(task.units(), 1);
+        assert_eq!(app.quick_text, "");
+
+        app.active_pair = Some(PairProgress {
+            target: "laptop".into(),
+            peer_fp: None,
+            stage: PairStage::Connecting,
+            sas_code: None,
+        });
+        app.manual_pair_input = "192.0.2.1".into();
+        let task = app.update(Message::SubmitManualPair);
+        assert_eq!(task.units(), 0);
+        assert_eq!(app.manual_pair_input, "192.0.2.1");
+
+        clean_up(&node, dir);
     }
 
     #[test]

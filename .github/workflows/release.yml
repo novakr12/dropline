@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Dropline release version (e.g. 0.1.16)"
+        description: "Dropline release version (e.g. 0.1.17)"
         type: string
-        default: "0.1.16"
+        default: "0.1.17"
         required: true
       publish:
         description: "Create GitHub release"
@@ -25,6 +25,10 @@ permissions:
   contents: read
 
 jobs:
+  tests:
+    name: Tests
+    uses: ./.github/workflows/ci.yml
+
   meta:
     name: Resolve version
     runs-on: ubuntu-24.04
@@ -145,7 +149,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [meta, linux, windows]
+    needs: [tests, meta, linux, windows]
     if: github.event_name == 'push' || inputs.publish == true
     runs-on: ubuntu-24.04
     timeout-minutes: 10

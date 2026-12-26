@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.16
+Version:        0.1.17
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -21,6 +21,13 @@ BuildRequires:  systemd-rpm-macros
 BuildRequires:  zstd
 
 Requires:       hicolor-icon-theme
+Requires:       libX11
+Requires:       libX11-xcb
+Requires:       libXcursor
+Requires:       libXi
+Requires:       libxkbcommon
+Requires:       libxkbcommon-x11
+Requires:       libwayland-client
 Recommends:     wl-clipboard
 Recommends:     xdg-utils
 Recommends:     libnotify
@@ -77,6 +84,11 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.17-1
+- A pairing address you typed comes back when pairing fails
+- Commands with an empty device name after --to stop with an error instead of picking a device
+- Packages now list every window library the app needs, so it also starts on a minimal system
+
 * Fri Dec 25 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.16-1
 - Show the first words of copied text that starts with blank lines
 

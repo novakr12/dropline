@@ -78,7 +78,7 @@ Architecture: ${arch}
 Maintainer: novakr12 <novakr12@users.noreply.github.com>
 Homepage: https://github.com/novakr12/dropline
 Installed-Size: ${installed_size}
-Depends: libc6, libgcc-s1, hicolor-icon-theme
+Depends: libc6, libgcc-s1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, hicolor-icon-theme
 Recommends: wl-clipboard, xdg-utils, libnotify-bin, curl
 Description: Local-first LAN and Tailscale file drop and clipboard sync
  Lightweight native Rust cross-device transfer tool rendered on the CPU with

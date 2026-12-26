@@ -2,10 +2,12 @@ name: CI
 
 on:
   push:
+    branches: ["**"]
   pull_request:
+  workflow_call:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -39,6 +41,9 @@ jobs:
           dpkg-deb --info "dist/linux/dropline_${version}_amd64.deb"
           dpkg-deb --contents "dist/linux/dropline_${version}_amd64.deb"
           tar -tzf "dist/linux/dropline-${version}-x86_64-linux.tar.gz" >/dev/null
+      - name: Check that the installed app starts
+        run: |
+          bash packaging/deb/check-start.sh dist/linux/*.deb Dropline dropline
           rm -rf dist/linux
 
   metadata:

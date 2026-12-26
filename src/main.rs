@@ -40,8 +40,8 @@ fn split_to_flag(args: &[String]) -> (Vec<String>, Option<String>) {
     let mut to = None;
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--to" && i + 1 < args.len() {
-            to = Some(args[i + 1].clone());
+        if args[i] == "--to" {
+            to = Some(args.get(i + 1).cloned().unwrap_or_default());
             i += 2;
         } else if let Some(val) = args[i].strip_prefix("--to=") {
             to = Some(val.to_string());
@@ -366,5 +366,104 @@ async fn run_cli(config_dir: PathBuf, cmd: &str, args: &[String]) -> Result<(), 
             Ok(())
         }
         other => Err(format!("unknown command '{other}' (try --help)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dropline_core::OsKind;
+    use dropline_core::config::{Config, PeerStore, TrustedPeer, save_config_to, save_peers_to};
+
+    fn parse(args: &[&str]) -> (Vec<String>, Option<String>) {
+        let owned: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        split_to_flag(&owned)
+    }
+
+    #[test]
+    fn the_receiver_can_be_named_anywhere_in_a_command() {
+        let expected = (
+            vec!["a b.txt".to_string(), "c.txt".to_string()],
+            Some("laptop".to_string()),
+        );
+        for args in [
+            &["a b.txt", "--to", "laptop", "c.txt"][..],
+            &["--to", "laptop", "a b.txt", "c.txt"][..],
+            &["a b.txt", "c.txt", "--to=laptop"][..],
+        ] {
+            assert_eq!(parse(args), expected, "{args:?}");
+        }
+        assert_eq!(
+            parse(&["a b.txt", "c.txt"]),
+            (vec!["a b.txt".to_string(), "c.txt".to_string()], None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_command_never_picks_another_device_than_the_one_named() {
+        let dir = std::env::temp_dir().join(format!("dropline-cli-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let desktop_fp = "aa".repeat(32);
+        let laptop_fp = "bb".repeat(32);
+        let trusted = |name: &str, fingerprint: &str| TrustedPeer {
+            device_id: fingerprint[..16].to_string(),
+            name: name.to_string(),
+            os: OsKind::Linux,
+            fingerprint: fingerprint.to_string(),
+            lan_ip: Some("192.0.2.1".to_string()),
+            direct_ip: None,
+            tailscale_ip: None,
+            magic_dns: None,
+            port: 9,
+            paired_at_ms: 0,
+        };
+        let store = PeerStore {
+            peers: vec![
+                trusted("Desktop", &desktop_fp),
+                trusted("Laptop", &laptop_fp),
+            ],
+        };
+        save_peers_to(&dir, &store).unwrap();
+        let cfg = Config {
+            download_dir: dir.join("downloads"),
+            ..Config::default()
+        };
+        save_config_to(&dir, &cfg).unwrap();
+
+        let node = DroplineNode::start(
+            dir.clone(),
+            Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        for args in [&["hi", "--to", "laptop"][..], &["hi", "--to=LAPTOP"][..]] {
+            let to = parse(args).1;
+            assert_eq!(
+                resolve_cli_peer(&node, to.as_deref()).await,
+                Ok(laptop_fp.clone()),
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["hi", "--to", "tablet"][..],
+            &["hi", "--to", ""][..],
+            &["hi", "--to="][..],
+            &["hi", "--to"][..],
+        ] {
+            let to = parse(args).1;
+            let result = resolve_cli_peer(&node, to.as_deref()).await;
+            assert!(result.is_err(), "{args:?}");
+        }
+        assert!(resolve_cli_peer(&node, None).await.is_ok());
+
+        node.unpair(&desktop_fp).await.unwrap();
+        node.unpair(&laptop_fp).await.unwrap();
+        assert!(resolve_cli_peer(&node, None).await.is_err());
+
+        node.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

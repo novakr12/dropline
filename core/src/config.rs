@@ -202,3 +202,40 @@ pub fn save_peers_to(dir: &Path, store: &PeerStore) -> Result<(), String> {
     let bytes = serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?;
     atomic_write(&path, &bytes).map_err(|e| e.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_from_another_version_are_kept() {
+        let dir = std::env::temp_dir().join(format!("dropline-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"device_name":"Office PC","port":5000,"theme":"light","auto_accept_paired":false,"removed_setting":true}"#,
+        )
+        .unwrap();
+
+        let cfg = load_config_from(&dir);
+        assert_eq!(
+            cfg,
+            Config {
+                device_name: "Office PC".to_string(),
+                port: 5000,
+                theme: ThemeMode::Light,
+                auto_accept_paired: false,
+                ..Config::default()
+            }
+        );
+
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["config.json".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

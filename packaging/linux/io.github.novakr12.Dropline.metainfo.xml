@@ -26,6 +26,15 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.17" date="2026-12-26">
+      <description>
+        <ul>
+          <li>A pairing address you typed comes back when pairing fails.</li>
+          <li>Commands with an empty device name after --to stop with an error instead of picking a device.</li>
+          <li>Packages now list every window library the app needs, so it also starts on a minimal system.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.16" date="2026-12-25">
       <description>
         <ul>
