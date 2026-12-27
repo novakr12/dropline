@@ -16,7 +16,7 @@ pub fn is_ready() -> bool {
 #[cfg(target_os = "linux")]
 pub async fn start(tx: UnboundedSender<TrayEvent>) {
     use ksni::menu::{MenuItem, StandardItem};
-    use ksni::{Icon, OfflineReason, ToolTip, Tray, TrayMethods};
+    use ksni::{Error as KsniError, Icon, ToolTip, Tray, TrayMethods};
 
     struct DroplineTray {
         tx: UnboundedSender<TrayEvent>,
@@ -43,14 +43,14 @@ pub async fn start(tx: UnboundedSender<TrayEvent>) {
             }
         }
 
-        fn activate(&mut self, _x: i32, _y: i32) {
+        fn activate(&mut self, _x: i32, _y: i32, _xdg_token: Option<String>) {
             let _ = self.tx.send(TrayEvent::Open);
         }
 
         fn menu(&self) -> Vec<MenuItem<Self>> {
             let item = |label: &str, event: TrayEvent| StandardItem {
                 label: label.to_string(),
-                activate: Box::new(move |tray: &mut Self| {
+                activate: Box::new(move |tray: &mut Self, _| {
                     let _ = tray.tx.send(event);
                 }),
                 ..Default::default()
@@ -62,11 +62,11 @@ pub async fn start(tx: UnboundedSender<TrayEvent>) {
             ]
         }
 
-        fn watcher_online(&self) {
+        fn tray_available(&self) {
             READY.store(true, Ordering::Release);
         }
 
-        fn watcher_offline(&self, _reason: OfflineReason) -> bool {
+        fn tray_unavailable(&self, _reason: KsniError) -> bool {
             READY.store(false, Ordering::Release);
             true
         }

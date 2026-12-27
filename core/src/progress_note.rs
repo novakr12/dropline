@@ -3,9 +3,9 @@ mod platform {
     use std::collections::HashMap;
     use std::pin::Pin;
     use std::time::Duration;
+    use zbus::Variant;
     use zbus::export::futures_core::Stream;
     use zbus::proxy::SignalStream;
-    use zbus::zvariant::Value;
 
     const NAME: &str = "org.freedesktop.Notifications";
     const PATH: &str = "/org/freedesktop/Notifications";
@@ -39,12 +39,12 @@ mod platform {
         ) -> Option<u32> {
             let (proxy, _) = self.desktop.as_ref()?;
             let mut hints = HashMap::from([
-                ("urgency", Value::from(0u8)),
-                ("transient", Value::from(true)),
-                ("category", Value::from("transfer")),
+                ("urgency", Variant::from(0u8)),
+                ("transient", Variant::from(true)),
+                ("category", Variant::from("transfer")),
             ]);
             if let Some(percent) = percent {
-                hints.insert("value", Value::from(i32::from(percent)));
+                hints.insert("value", Variant::from(i32::from(percent)));
             }
             let actions: [&str; 0] = [];
             let request = (
