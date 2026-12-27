@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.19
+Version:        0.1.20
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -84,6 +84,12 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Sun Dec 27 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.20-1
+- Pairing always asks on the other device too, so pairing again works when only one side still remembers the other
+- When pairing fails, the app shows the reason the other device gave, and cancelling on one device closes the request on the other
+- At most four requests can wait for an answer, one for each device, so nobody can flood you with them
+- Files with names that Windows cannot store, such as CON or NUL, are refused
+
 * Sat Dec 26 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.19-1
 - Hash and send each file in a single pass, with one connection and one read from disk, and stay compatible with older versions of Dropline
 

@@ -26,6 +26,16 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.20" date="2026-12-27">
+      <description>
+        <ul>
+          <li>Pairing always asks on the other device too, so pairing again works when only one side still remembers the other.</li>
+          <li>When pairing fails, the app shows the reason the other device gave, and cancelling on one device closes the request on the other.</li>
+          <li>At most four requests can wait for an answer, one for each device, so nobody can flood you with them.</li>
+          <li>Files with names that Windows cannot store, such as CON or NUL, are refused.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.1.19" date="2026-12-26">
       <description>
         <ul>
