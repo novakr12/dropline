@@ -56,9 +56,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v7
-      - uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: rustsec/actions/cargo-audit-install@main
+      - run: cargo audit
 
   metadata:
     name: Desktop file, scripts and version consistency
