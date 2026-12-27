@@ -188,7 +188,12 @@ async fn run_daemon(config_dir: PathBuf) -> Result<(), String> {
             ev = rx.recv() => {
                 match ev {
                     Ok(NodeEvent::IncomingRequest(req)) => {
+                        let known = is_paired(&node, &req.peer_fp).await;
+                        let again = known && matches!(req.kind, PendingKind::Pair);
                         match req.kind {
+                            PendingKind::Pair if again => {
+                                println!("Pairing again with {} (SAS {})", req.peer_name, req.sas_code);
+                            }
                             PendingKind::Pair => {
                                 println!("Declined pair request from {}. To pair, run `dropline pair <its address>` on this machine.", req.peer_name);
                             }
@@ -197,7 +202,7 @@ async fn run_daemon(config_dir: PathBuf) -> Result<(), String> {
                                 println!("Declined file offer from {} ({} files): nobody can approve it here.", req.peer_name, files.len());
                             }
                         }
-                        node.respond_request(req.id, false).await;
+                        node.respond_request(req.id, again).await;
                     }
                     Ok(NodeEvent::ActivityAdded(item)) => {
                         println!("[{}] {} — {}", item.kind.label(), item.peer_name, item.summary);
@@ -210,6 +215,13 @@ async fn run_daemon(config_dir: PathBuf) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+async fn is_paired(node: &DroplineNode, fingerprint: &str) -> bool {
+    node.list_peers()
+        .await
+        .iter()
+        .any(|p| p.paired && p.fingerprint.eq_ignore_ascii_case(fingerprint))
 }
 
 async fn confirm_pairing_on_terminal(

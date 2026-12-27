@@ -33,14 +33,14 @@ impl DroplineApp {
                 Task::none()
             }
             NodeEvent::IncomingRequest(req) => {
+                if self.cfg.notifications && !matches!(req.kind, PendingKind::ConfirmPair) {
+                    let wants = match req.kind {
+                        PendingKind::Pair | PendingKind::ConfirmPair => "wants to pair",
+                        PendingKind::FileOffer { .. } => "wants to send you files",
+                    };
+                    send_notification("Dropline", &format!("{} {wants}", req.peer_name));
+                }
                 let show = if self.window_id.is_none() {
-                    if self.cfg.notifications {
-                        let wants = match req.kind {
-                            PendingKind::Pair | PendingKind::ConfirmPair => "wants to pair",
-                            PendingKind::FileOffer { .. } => "wants to send you files",
-                        };
-                        send_notification("Dropline", &format!("{} {wants}", req.peer_name));
-                    }
                     self.show_window()
                 } else {
                     Task::none()

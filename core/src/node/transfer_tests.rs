@@ -385,6 +385,64 @@ async fn unpairing_a_device_cuts_off_its_access() {
     assert!(load_peers_from(&receiver.dir).unwrap().peers.is_empty());
 }
 
+async fn next_request(events: &mut broadcast::Receiver<NodeEvent>) -> PendingRequest {
+    loop {
+        if let NodeEvent::IncomingRequest(request) = events.recv().await.unwrap() {
+            return request;
+        }
+    }
+}
+
+#[tokio::test]
+async fn giving_up_on_pairing_takes_the_prompt_away() {
+    let laptop = TestNode::start("giveup-laptop").await;
+    let pc = TestNode::start("giveup-pc").await;
+    let target = format!("127.0.0.1:{}", pc.node.local_addr().port());
+    let mut on_pc = pc.node.subscribe();
+
+    let node = laptop.node.clone();
+    let attempt = tokio::spawn(async move { node.pair_target(&target).await });
+    let request = tokio::time::timeout(WAIT, next_request(&mut on_pc)).await;
+    let id = request.expect("the PC never asked").id;
+    attempt.abort();
+    tokio::time::timeout(WAIT, async {
+        while !matches!(on_pc.recv().await.unwrap(), NodeEvent::RequestResolved(r) if r == id) {}
+    })
+    .await
+    .expect("the prompt stayed on the PC");
+    assert!(pc.node.inner.pending.lock().await.is_empty());
+    assert!(pc.node.list_peers().await.iter().all(|p| !p.paired));
+}
+
+#[tokio::test]
+async fn pairing_again_still_asks_the_other_device() {
+    let laptop = TestNode::start("repair-laptop").await;
+    let pc = TestNode::start("repair-pc").await;
+    pc.trust(&laptop).await;
+    let target = format!("127.0.0.1:{}", pc.node.local_addr().port());
+
+    for accept in [false, true] {
+        let mut on_pc = pc.node.subscribe();
+        let mut on_laptop = laptop.node.subscribe();
+        let asked = async {
+            let request = next_request(&mut on_pc).await;
+            assert!(matches!(request.kind, PendingKind::Pair));
+            pc.node.respond_request(request.id, accept).await;
+            if accept {
+                let confirm = next_request(&mut on_laptop).await;
+                assert_eq!(confirm.sas_code, request.sas_code);
+                laptop.node.respond_request(confirm.id, true).await;
+            }
+        };
+        let (paired, asked) = tokio::join!(
+            laptop.node.pair_target(&target),
+            tokio::time::timeout(WAIT, asked)
+        );
+        asked.expect("the PC never asked");
+        assert_eq!(paired.is_ok(), accept);
+    }
+}
+
 #[tokio::test]
 async fn stranger_at_a_paired_address_receives_nothing() {
     let (sender, receiver) = paired("stranger").await;

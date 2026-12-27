@@ -165,6 +165,13 @@ impl DroplineNode {
         let reply = tokio::time::timeout(Duration::from_secs(10), read_envelope(&mut tls))
             .await
             .map_err(|_| OUTDATED.to_string())??;
+        if let Envelope::PairResponse {
+            reason: Some(reason),
+            ..
+        } = reply
+        {
+            return Err(reason);
+        }
         let Envelope::PairNonce { nonce: peer_nonce } = reply else {
             return Err(OUTDATED.to_string());
         };

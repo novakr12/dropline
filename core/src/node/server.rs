@@ -320,19 +320,24 @@ impl Connection {
             return Err("pairing commitment mismatch".to_string());
         }
         let code = sas_code(&self.peer_fp, our_fp, &peer_nonce, &nonce);
-        let approval = if self.trusted.is_some() {
-            ApprovalOutcome::Approved
-        } else {
-            self.state
-                .request_user_approval(PendingRequest {
-                    id: self.state.next_uid(),
-                    peer_name: name.clone(),
-                    peer_os: os,
-                    peer_fp: self.peer_fp.clone(),
-                    sas_code: code.clone(),
-                    kind: PendingKind::Pair,
-                })
-                .await
+        let id = self.state.next_uid();
+        let asked = self.state.request_user_approval(PendingRequest {
+            id,
+            peer_name: name.clone(),
+            peer_os: os,
+            peer_fp: self.peer_fp.clone(),
+            sas_code: code.clone(),
+            kind: PendingKind::Pair,
+        });
+        tokio::pin!(asked);
+        let approval = tokio::select! {
+            biased;
+            answer = &mut asked => answer,
+            _ = self.tls.read_u8() => {
+                self.state.pending.lock().await.remove(&id);
+                asked.await;
+                return Err("the other device stopped pairing".to_string());
+            }
         };
         let accepted = approval.is_approved();
         let cfg = self.state.config.read().await.clone();
