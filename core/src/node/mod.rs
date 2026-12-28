@@ -60,10 +60,10 @@ pub struct PendingRequest {
 }
 
 /// What became of a prompt asking the user to approve an incoming request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ApprovalOutcome {
-    /// The user said yes.
-    Approved,
+    /// The user said yes, optionally to a folder they picked instead of the default one.
+    Approved(Option<PathBuf>),
     /// The user said no, or the prompt timed out.
     Declined,
     /// The prompt was never shown: the queue is full or this device already has one open.
@@ -71,8 +71,8 @@ pub(crate) enum ApprovalOutcome {
 }
 
 impl ApprovalOutcome {
-    pub(crate) fn is_approved(self) -> bool {
-        matches!(self, Self::Approved)
+    pub(crate) fn is_approved(&self) -> bool {
+        matches!(self, Self::Approved(_))
     }
 }
 
@@ -102,6 +102,8 @@ pub enum NodeEvent {
     ShowWindow,
 }
 
+type PendingEntry = (String, oneshot::Sender<Option<Option<PathBuf>>>);
+
 pub(crate) struct SharedState {
     pub config_dir: PathBuf,
     pub identity: DeviceIdentity,
@@ -114,7 +116,9 @@ pub(crate) struct SharedState {
     pub discovered: RwLock<HashMap<String, DiscoveredPeer>>,
     pub tailscale_self: RwLock<Option<TailscaleSelf>>,
     /// Outstanding prompts, keyed by request id, each remembering the device that asked for it.
-    pub pending: Mutex<HashMap<u64, (String, oneshot::Sender<bool>)>>,
+    /// The answer is `None` when declined, `Some(None)` when accepted into the default folder and
+    /// `Some(Some(dir))` when accepted into a folder the user picked.
+    pub pending: Mutex<HashMap<u64, PendingEntry>>,
     pub clipboard_guard: Mutex<ClipboardGuard>,
     pub conn_semaphore: Arc<Semaphore>,
     has_window: AtomicBool,
@@ -321,6 +325,12 @@ impl SharedState {
     pub(crate) async fn request_user_approval(&self, req: PendingRequest) -> ApprovalOutcome {
         let id = req.id;
         let peer_fp = req.peer_fp.to_ascii_lowercase();
+        // A file offer gets longer, because answering it may mean browsing folders in the OS
+        // picker first.
+        let wait = match req.kind {
+            PendingKind::FileOffer { .. } => Duration::from_secs(120),
+            PendingKind::Pair | PendingKind::ConfirmPair => Duration::from_secs(60),
+        };
         let (tx, rx) = oneshot::channel();
         {
             let mut pending = self.pending.lock().await;
@@ -332,17 +342,16 @@ impl SharedState {
             pending.insert(id, (peer_fp, tx));
         }
         self.emit(NodeEvent::IncomingRequest(req));
-        let approved = tokio::time::timeout(Duration::from_secs(60), rx)
+        let chosen = tokio::time::timeout(wait, rx)
             .await
             .ok()
             .and_then(Result::ok)
-            .unwrap_or(false);
+            .flatten();
         self.pending.lock().await.remove(&id);
         self.emit(NodeEvent::RequestResolved(id));
-        if approved {
-            ApprovalOutcome::Approved
-        } else {
-            ApprovalOutcome::Declined
+        match chosen {
+            Some(custom_dir) => ApprovalOutcome::Approved(custom_dir),
+            None => ApprovalOutcome::Declined,
         }
     }
 }
@@ -504,7 +513,15 @@ impl DroplineNode {
 
     pub async fn respond_request(&self, id: u64, accept: bool) {
         if let Some((_, tx)) = self.inner.pending.lock().await.remove(&id) {
-            let _ = tx.send(accept);
+            let _ = tx.send(accept.then_some(None));
+        }
+    }
+
+    /// Accept the incoming transfer behind `id` and put it in `dest_dir` instead of the folder
+    /// Dropline would have picked on its own.
+    pub async fn respond_request_to(&self, id: u64, dest_dir: PathBuf) {
+        if let Some((_, tx)) = self.inner.pending.lock().await.remove(&id) {
+            let _ = tx.send(Some(Some(dest_dir)));
         }
     }
 

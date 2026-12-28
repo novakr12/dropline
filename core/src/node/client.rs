@@ -23,6 +23,9 @@ use tokio_rustls::client::TlsStream;
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(65);
 const FAILURE_REASON_TIMEOUT: Duration = Duration::from_secs(2);
+/// Reading the receiver's answer to a file offer may have to wait for a person to answer the
+/// prompt, which gets 120 seconds, plus a little slack for the answer to make it back.
+const FILE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(125);
 
 /// Offer a batch of files and read the receiver's answer.
 async fn offer_files(tls: &mut TlsStream<TcpStream>, offer: &Envelope) -> Result<Envelope, String> {
@@ -32,7 +35,7 @@ async fn offer_files(tls: &mut TlsStream<TcpStream>, offer: &Envelope) -> Result
     }
     async {
         write_envelope(tls, offer).await?;
-        tokio::time::timeout(Duration::from_secs(65), read_envelope(tls))
+        tokio::time::timeout(FILE_ACCEPT_TIMEOUT, read_envelope(tls))
             .await
             .map_err(|_| "timed out waiting for the peer to accept".to_string())?
     }

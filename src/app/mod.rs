@@ -76,6 +76,8 @@ pub enum Message {
     SendNote,
     SendUrl,
     RespondRequest(u64, bool),
+    PickRequestSaveDir(u64),
+    RequestSaveDirPicked(u64, Option<PathBuf>),
     DismissTransfer,
     CopyPairingUri,
     CopyText(String),
@@ -416,6 +418,8 @@ impl DroplineApp {
             Message::SendNote => self.on_send_note(),
             Message::SendUrl => self.on_send_url(),
             Message::RespondRequest(id, accept) => self.on_respond_request(id, accept),
+            Message::PickRequestSaveDir(id) => self.on_pick_request_save_dir(id),
+            Message::RequestSaveDirPicked(id, dir) => self.on_request_save_dir_picked(id, dir),
             Message::DismissTransfer => {
                 self.active_transfer = None;
                 Task::none()

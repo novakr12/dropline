@@ -307,6 +307,39 @@ impl DroplineApp {
         )
     }
 
+    /// Let the user pick the folder an incoming transfer should land in, instead of the default
+    /// download folder the Accept button would use.
+    pub(super) fn on_pick_request_save_dir(&mut self, id: u64) -> Task<Message> {
+        let initial = self.cfg.download_dir.clone();
+        Task::perform(pick_folder_dialog(initial), move |picked| {
+            Message::RequestSaveDirPicked(id, picked)
+        })
+    }
+
+    pub(super) fn on_request_save_dir_picked(
+        &mut self,
+        id: u64,
+        dir: Option<PathBuf>,
+    ) -> Task<Message> {
+        let Some(dir) = dir else {
+            // Closing the picker leaves the prompt up, so the user can still answer it.
+            return Task::none();
+        };
+        if !self.pending.iter().any(|r| r.id == id) {
+            self.set_toast("Transfer request expired", true);
+            return Task::none();
+        }
+        self.pending.retain(|r| r.id != id);
+        let node = self.node.clone();
+        Task::perform(
+            async move {
+                node.respond_request_to(id, dir.clone()).await;
+                Ok(format!("Saving to {}", dir.display()))
+            },
+            Message::ActionDone,
+        )
+    }
+
     pub(super) fn on_copy_pairing_uri(&mut self) -> Task<Message> {
         let uri = self.pairing_uri.clone();
         if uri.is_empty() {

@@ -423,6 +423,12 @@ impl DroplineApp {
                     .size(15)
                     .text_size(12)
                     .on_toggle(Message::ToggleAutoAccept),
+                text(
+                    "When off, incoming transfers pause so you can accept to the default folder \
+                     or pick another folder with Save to…."
+                )
+                .size(11)
+                .color(palette.muted),
                 checkbox(self.cfg.sync_clipboard)
                     .label("Sync clipboard with online paired devices")
                     .size(15)

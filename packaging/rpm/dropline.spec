@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.20
+Version:        0.1.21
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -84,6 +84,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Mon Dec 28 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.21-1
+- Add per-transfer Save to folder option
+
 * Sun Dec 27 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.20-1
 - Pairing always asks on the other device too, so pairing again works when only one side still remembers the other
 - When pairing fails, the app shows the reason the other device gave, and cancelling on one device closes the request on the other

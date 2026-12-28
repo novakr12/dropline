@@ -94,9 +94,9 @@ pub(crate) async fn run_accept_loop(
 }
 
 /// Why a request was turned down, as told to the peer that asked.
-fn refusal_reason(outcome: ApprovalOutcome, declined: &'static str) -> Option<&'static str> {
+fn refusal_reason(outcome: &ApprovalOutcome, declined: &'static str) -> Option<&'static str> {
     match outcome {
-        ApprovalOutcome::Approved => None,
+        ApprovalOutcome::Approved(_) => None,
         ApprovalOutcome::Declined => Some(declined),
         ApprovalOutcome::Refused => Some("too many requests are already waiting for approval"),
     }
@@ -369,7 +369,7 @@ impl Connection {
             self.state
                 .emit(NodeEvent::PeersUpdated(self.state.merged_peers().await));
         }
-        let reason = refusal_reason(approval, "pairing declined");
+        let reason = refusal_reason(&approval, "pairing declined");
         let reply = pair_response(&self.state, accepted, reason).await;
         write_envelope(&mut self.tls, &reply).await?;
         Ok(())
@@ -403,6 +403,7 @@ impl Connection {
             Some(peer) => peer.name.clone(),
             None => self.remote_addr.ip().to_string(),
         };
+        let mut custom_dir: Option<PathBuf> = None;
         let refusal = if backup {
             self.backup_refusal(&cfg)
         } else if self.auto_accepts(&cfg) {
@@ -423,7 +424,10 @@ impl Connection {
                     },
                 })
                 .await;
-            refusal_reason(approval, "declined")
+            if let ApprovalOutcome::Approved(dir) = &approval {
+                custom_dir = dir.clone();
+            }
+            refusal_reason(&approval, "declined")
         };
         let answer = Envelope::FileAccept {
             transfer_id: transfer_id.clone(),
@@ -444,7 +448,10 @@ impl Connection {
                 }
             }
         }
-        let dest_dir = photo_dir.unwrap_or(&cfg.download_dir);
+        let dest_dir: &Path = custom_dir
+            .as_deref()
+            .or(photo_dir.map(PathBuf::as_path))
+            .unwrap_or(&cfg.download_dir);
         let progress = TransferProgress {
             transfer_id: transfer_id.clone(),
             peer_name: peer_name.clone(),

@@ -434,6 +434,28 @@ impl DroplineApp {
                 }
             };
             let id = req.id;
+            let mut actions = row![
+                button(text("Decline").size(12))
+                    .padding([5, 10])
+                    .style(theme::danger_button(palette))
+                    .on_press(Message::RespondRequest(id, false))
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            if matches!(req.kind, PendingKind::FileOffer { .. }) {
+                actions = actions.push(
+                    button(text("Save to…").size(12))
+                        .padding([5, 10])
+                        .style(theme::subtle_button(palette))
+                        .on_press(Message::PickRequestSaveDir(id)),
+                );
+            }
+            actions = actions.push(
+                button(text("Accept").size(12))
+                    .padding([5, 12])
+                    .style(theme::primary_button(palette))
+                    .on_press(Message::RespondRequest(id, true)),
+            );
             col = col.push(
                 container(
                     row![
@@ -443,14 +465,7 @@ impl DroplineApp {
                         ]
                         .width(Length::Fill)
                         .spacing(2),
-                        button(text("Decline").size(12))
-                            .padding([5, 10])
-                            .style(theme::danger_button(palette))
-                            .on_press(Message::RespondRequest(id, false)),
-                        button(text("Accept").size(12))
-                            .padding([5, 12])
-                            .style(theme::primary_button(palette))
-                            .on_press(Message::RespondRequest(id, true)),
+                        actions,
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),

@@ -1094,6 +1094,45 @@ async fn tampered_streamed_digests_are_rejected_and_leave_no_files_behind() {
 }
 
 #[tokio::test]
+async fn save_to_custom_folder_writes_outside_default_dir() {
+    let (sender, receiver) = paired("save-to").await;
+    let mut cfg = receiver.node.config().await;
+    cfg.auto_accept_paired = false;
+    receiver.node.update_config(cfg).await.unwrap();
+    let custom_dir = receiver.dir.join("picked-by-hand");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    let mut events = receiver.node.subscribe();
+    let node = receiver.node.clone();
+    let dest = custom_dir.clone();
+    let save_to_custom = tokio::spawn(async move {
+        loop {
+            if let NodeEvent::IncomingRequest(request) = events.recv().await.unwrap() {
+                assert!(matches!(request.kind, PendingKind::FileOffer { .. }));
+                node.respond_request_to(request.id, dest).await;
+                return;
+            }
+        }
+    });
+    let bytes = pattern(64 * 1024);
+    let file = sender.file("out", "report.pdf", &bytes);
+
+    let saved = sender
+        .node
+        .send_files(&receiver.fp(), vec![file])
+        .await
+        .unwrap();
+
+    tokio::time::timeout(WAIT, save_to_custom)
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = custom_dir.join("report.pdf");
+    assert_eq!(saved, std::slice::from_ref(&expected));
+    assert_eq!(std::fs::read(&expected).unwrap(), bytes);
+    assert!(names_in(&receiver.downloads()).is_empty());
+}
+
+#[tokio::test]
 async fn legacy_offer_without_streamed_hashes_is_still_accepted() {
     let (sender, receiver) = paired("legacy").await;
     let payload: &[u8] = b"hello legacy";
