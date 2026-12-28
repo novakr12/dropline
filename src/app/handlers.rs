@@ -56,32 +56,7 @@ impl DroplineApp {
                 self.active_pair = progress;
                 Task::none()
             }
-            NodeEvent::TransferUpdated(prog) => {
-                if !prog.is_over() {
-                    if prog.bytes_done > 0 {
-                        let same_id = self
-                            .transfer_started
-                            .as_ref()
-                            .is_some_and(|(id, _)| id == &prog.transfer_id);
-                        if !same_id {
-                            self.transfer_started =
-                                Some((prog.transfer_id.clone(), Instant::now()));
-                        }
-                    } else if self
-                        .transfer_started
-                        .as_ref()
-                        .is_some_and(|(id, _)| id != &prog.transfer_id)
-                    {
-                        self.transfer_started = None;
-                    }
-                } else {
-                    self.transfer_started = None;
-                }
-                if !prog.finished || prog.is_over() {
-                    self.active_transfer = Some(prog);
-                }
-                Task::none()
-            }
+            NodeEvent::TransferUpdated(prog) => self.on_transfer_updated(prog),
             NodeEvent::ActivityAdded(item) => {
                 self.activity.insert(0, item);
                 self.activity.truncate(120);

@@ -173,7 +173,7 @@ impl DroplineApp {
                 .as_ref()
                 .filter(|(id, _)| id == &prog.transfer_id)
                 .map(|(_, t)| *t);
-            col = col.push(transfer_card(prog, started, palette));
+            col = col.push(transfer_card(prog, started, self.send_queue.len(), palette));
         }
 
         let quick_bar = container(

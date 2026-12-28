@@ -142,6 +142,7 @@ fn format_speed_eta(bytes_done: u64, bytes_total: u64, started: Instant) -> Opti
 fn transfer_card<'a>(
     prog: &'a TransferProgress,
     started: Option<Instant>,
+    queued: usize,
     palette: Palette,
 ) -> Element<'a, Message> {
     let several = prog.files_total > 1;
@@ -205,6 +206,25 @@ fn transfer_card<'a>(
         header_row = header_row.push(text(meta).size(11).color(palette.muted));
     }
     header_row = header_row.push(text(size_text).size(11).color(palette.muted));
+
+    if queued > 0 {
+        header_row = header_row.push(
+            container(
+                text(format!("+{queued} queued"))
+                    .size(10)
+                    .line_height(1.0)
+                    .color(palette.muted),
+            )
+            .padding([2, 6])
+            .style(theme::badge_chip(palette)),
+        );
+        header_row = header_row.push(
+            button(text("Clear").size(10))
+                .padding([1, 6])
+                .style(theme::subtle_button(palette))
+                .on_press(Message::ClearSendQueue),
+        );
+    }
 
     if prog.is_over() {
         if !prog.saved.is_empty() {

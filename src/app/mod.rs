@@ -1,4 +1,5 @@
 mod handlers;
+mod transfers;
 mod view;
 
 use crate::dialogs::{pick_files_dialog, pick_folder_dialog};
@@ -65,6 +66,7 @@ pub enum Message {
     PickFolderToSend,
     FilesPicked(Vec<PathBuf>),
     CancelTransfer(String),
+    ClearSendQueue,
     PickDownloadDir,
     DownloadDirPicked(Option<PathBuf>),
     PickPhotoDir,
@@ -158,6 +160,7 @@ pub struct DroplineApp {
     pub(super) active_pair: Option<PairProgress>,
     pub(super) active_transfer: Option<TransferProgress>,
     pub(super) transfer_started: Option<(String, Instant)>,
+    pub(super) send_queue: std::collections::VecDeque<(String, Vec<PathBuf>)>,
     pub(super) activity: Vec<ActivityItem>,
     pub(super) tailscale_self: Option<TailscaleSelf>,
     pub(super) pairing_uri: String,
@@ -203,6 +206,7 @@ impl DroplineApp {
             active_pair: None,
             active_transfer: None,
             transfer_started: None,
+            send_queue: std::collections::VecDeque::new(),
             activity: Vec::new(),
             tailscale_self: None,
             pairing_uri: String::new(),
@@ -436,16 +440,8 @@ impl DroplineApp {
                 self.transfer_started = None;
                 Task::none()
             }
-            Message::CancelTransfer(id) => {
-                let node = self.node.clone();
-                Task::perform(
-                    async move {
-                        node.cancel_transfer(&id).await;
-                        Ok("Cancelling transfer…".to_string())
-                    },
-                    Message::ActionDone,
-                )
-            }
+            Message::CancelTransfer(id) => self.on_cancel_transfer(id),
+            Message::ClearSendQueue => self.on_clear_send_queue(),
             Message::CopyPairingUri => self.on_copy_pairing_uri(),
             Message::CopyText(s) => Task::perform(
                 tokio::task::spawn_blocking(move || {
@@ -595,26 +591,6 @@ impl DroplineApp {
             }
         }
         Task::none()
-    }
-
-    fn send_files_task(&mut self, paths: Vec<PathBuf>) -> Task<Message> {
-        let Some(fp) = self.selected_fp.clone() else {
-            self.set_toast("Select a device before sending files", true);
-            return Task::none();
-        };
-        let count = paths.len();
-        let node = self.node.clone();
-        Task::perform(
-            async move {
-                node.send_files(&fp, paths).await?;
-                Ok(if count == 1 {
-                    "Sent 1 file".to_string()
-                } else {
-                    format!("Sent {count} files")
-                })
-            },
-            Message::ActionDone,
-        )
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
