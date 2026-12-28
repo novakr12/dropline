@@ -62,7 +62,9 @@ pub enum Message {
     Refresh,
     SelectPeer(String),
     PickFiles,
+    PickFolderToSend,
     FilesPicked(Vec<PathBuf>),
+    CancelTransfer(String),
     PickDownloadDir,
     DownloadDirPicked(Option<PathBuf>),
     PickPhotoDir,
@@ -155,6 +157,7 @@ pub struct DroplineApp {
     pub(super) pending: Vec<PendingRequest>,
     pub(super) active_pair: Option<PairProgress>,
     pub(super) active_transfer: Option<TransferProgress>,
+    pub(super) transfer_started: Option<(String, Instant)>,
     pub(super) activity: Vec<ActivityItem>,
     pub(super) tailscale_self: Option<TailscaleSelf>,
     pub(super) pairing_uri: String,
@@ -199,6 +202,7 @@ impl DroplineApp {
             pending: Vec::new(),
             active_pair: None,
             active_transfer: None,
+            transfer_started: None,
             activity: Vec::new(),
             tailscale_self: None,
             pairing_uri: String::new(),
@@ -367,6 +371,13 @@ impl DroplineApp {
                 self.selected_by_user = self.selected_fp.is_some();
                 Task::perform(pick_files_dialog(), Message::FilesPicked)
             }
+            Message::PickFolderToSend => {
+                self.selected_by_user = self.selected_fp.is_some();
+                let initial = self.cfg.download_dir.clone();
+                Task::perform(pick_folder_dialog(initial), |picked| {
+                    Message::FilesPicked(picked.into_iter().collect())
+                })
+            }
             Message::FlushDroppedFiles(generation) => {
                 if let Some(paths) = self.drop_batch.take_if_current(generation) {
                     self.send_files_task(paths)
@@ -422,7 +433,18 @@ impl DroplineApp {
             Message::RequestSaveDirPicked(id, dir) => self.on_request_save_dir_picked(id, dir),
             Message::DismissTransfer => {
                 self.active_transfer = None;
+                self.transfer_started = None;
                 Task::none()
+            }
+            Message::CancelTransfer(id) => {
+                let node = self.node.clone();
+                Task::perform(
+                    async move {
+                        node.cancel_transfer(&id).await;
+                        Ok("Cancelling transfer…".to_string())
+                    },
+                    Message::ActionDone,
+                )
             }
             Message::CopyPairingUri => self.on_copy_pairing_uri(),
             Message::CopyText(s) => Task::perform(

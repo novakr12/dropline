@@ -119,6 +119,7 @@ pub(crate) struct SharedState {
     /// The answer is `None` when declined, `Some(None)` when accepted into the default folder and
     /// `Some(Some(dir))` when accepted into a folder the user picked.
     pub pending: Mutex<HashMap<u64, PendingEntry>>,
+    pub active_transfers: Mutex<HashMap<String, watch::Sender<bool>>>,
     pub clipboard_guard: Mutex<ClipboardGuard>,
     pub conn_semaphore: Arc<Semaphore>,
     has_window: AtomicBool,
@@ -134,6 +135,33 @@ impl SharedState {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub(crate) async fn register_transfer(&self, id: &str) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        self.active_transfers
+            .lock()
+            .await
+            .insert(id.to_string(), tx);
+        rx
+    }
+
+    pub(crate) async fn unregister_transfer(&self, id: &str) {
+        self.active_transfers.lock().await.remove(id);
+    }
+}
+
+pub(crate) async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+impl SharedState {
     pub(crate) fn emit(&self, ev: NodeEvent) {
         let _ = self.events.send(ev);
     }
@@ -411,6 +439,7 @@ impl DroplineNode {
             discovered: RwLock::new(HashMap::new()),
             tailscale_self: RwLock::new(None),
             pending: Mutex::new(HashMap::new()),
+            active_transfers: Mutex::new(HashMap::new()),
             clipboard_guard: Mutex::new(ClipboardGuard::default()),
             conn_semaphore: Arc::new(Semaphore::new(MAX_INBOUND_CONNECTIONS)),
             has_window: AtomicBool::new(false),
@@ -522,6 +551,16 @@ impl DroplineNode {
     pub async fn respond_request_to(&self, id: u64, dest_dir: PathBuf) {
         if let Some((_, tx)) = self.inner.pending.lock().await.remove(&id) {
             let _ = tx.send(Some(Some(dest_dir)));
+        }
+    }
+
+    /// Cancel an active inbound or outbound transfer by `transfer_id`.
+    pub async fn cancel_transfer(&self, transfer_id: &str) -> bool {
+        if let Some(tx) = self.inner.active_transfers.lock().await.get(transfer_id) {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
         }
     }
 

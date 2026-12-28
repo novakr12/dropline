@@ -28,6 +28,16 @@ pub struct Config {
     pub check_for_updates: bool,
     pub theme: ThemeMode,
     pub accent_hex: String,
+    #[serde(default)]
+    pub recent_save_dirs: Vec<PathBuf>,
+}
+
+impl Config {
+    pub fn record_recent_save_dir(&mut self, dir: PathBuf) {
+        self.recent_save_dirs.retain(|p| p != &dir);
+        self.recent_save_dirs.insert(0, dir);
+        self.recent_save_dirs.truncate(5);
+    }
 }
 
 impl Default for Config {
@@ -48,6 +58,7 @@ impl Default for Config {
             check_for_updates: true,
             theme: ThemeMode::Dark,
             accent_hex: "#E4E4E7".to_string(),
+            recent_save_dirs: Vec::new(),
         }
     }
 }

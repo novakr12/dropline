@@ -279,9 +279,13 @@ impl DroplineNode {
         let (peer_name, _) = self.resolve_peer_endpoints(peer_fp).await?;
         let transfer_id = format!("{:x}-{}", unix_now_ms(), self.inner.next_uid());
         let files_total = paths.len();
-        let res = self
-            .send_files_inner(peer_fp, paths, transfer_id.clone(), peer_name.clone())
-            .await;
+        let mut cancel_rx = self.inner.register_transfer(&transfer_id).await;
+        let res = tokio::select! {
+            biased;
+            () = super::wait_cancelled(&mut cancel_rx) => Err("Transfer cancelled".to_string()),
+            r = self.send_files_inner(peer_fp, paths, transfer_id.clone(), peer_name.clone()) => r,
+        };
+        self.inner.unregister_transfer(&transfer_id).await;
         if let Err(err) = &res {
             self.inner
                 .emit(NodeEvent::TransferUpdated(TransferProgress {
@@ -334,27 +338,9 @@ impl DroplineNode {
         // opened, and no file is ever read twice.
         let (_, mut tls, link) = self.connect_verified(peer_fp).await?;
 
-        let mut entries = Vec::with_capacity(paths.len());
-        let mut total_bytes = 0u64;
-        for path in &paths {
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| format!("invalid file name: {}", path.display()))?
-                .to_string();
-            let size = tokio::fs::metadata(path)
-                .await
-                .map_err(|e| format!("open {}: {e}", path.display()))?
-                .len();
-            total_bytes += size;
-            entries.push((
-                path.clone(),
-                FileMeta {
-                    rel_path: name,
-                    size,
-                    sha256: String::new(),
-                },
-            ));
+        let (entries, total_bytes) = collect_send_entries(&paths).await?;
+        if entries.is_empty() {
+            return Err("selected folder is empty".to_string());
         }
 
         let offer = Envelope::FileOffer {
@@ -381,6 +367,7 @@ impl DroplineNode {
 
         let files_total = entries.len();
         let progress = TransferProgress {
+            files_total,
             bytes_total: total_bytes,
             ..progress
         };
@@ -596,4 +583,74 @@ impl DroplineNode {
         );
         Ok(link)
     }
+}
+
+async fn collect_send_entries(
+    paths: &[PathBuf],
+) -> Result<(Vec<(PathBuf, FileMeta)>, u64), String> {
+    let owned = paths.to_vec();
+    tokio::task::spawn_blocking(move || {
+        let mut entries = Vec::new();
+        let mut total_bytes = 0u64;
+        for path in &owned {
+            let root_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| format!("invalid file name: {}", path.display()))?
+                .to_string();
+            let meta =
+                std::fs::metadata(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+            if meta.is_dir() {
+                let mut stack = vec![(path.clone(), root_name)];
+                while let Some((dir, prefix)) = stack.pop() {
+                    let read = std::fs::read_dir(&dir)
+                        .map_err(|e| format!("read {}: {e}", dir.display()))?;
+                    let mut children: Vec<_> = read.filter_map(Result::ok).collect();
+                    children.sort_by_key(|e| e.file_name());
+                    for entry in children {
+                        let ft = match entry.file_type() {
+                            Ok(ft) => ft,
+                            Err(_) => continue,
+                        };
+                        if ft.is_symlink() {
+                            continue;
+                        }
+                        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                            continue;
+                        };
+                        let rel = format!("{prefix}/{name}");
+                        let child_path = entry.path();
+                        if ft.is_dir() {
+                            stack.push((child_path, rel));
+                        } else if ft.is_file() {
+                            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                            total_bytes += size;
+                            entries.push((
+                                child_path,
+                                FileMeta {
+                                    rel_path: rel,
+                                    size,
+                                    sha256: String::new(),
+                                },
+                            ));
+                        }
+                    }
+                }
+            } else {
+                let size = meta.len();
+                total_bytes += size;
+                entries.push((
+                    path.clone(),
+                    FileMeta {
+                        rel_path: root_name,
+                        size,
+                        sha256: String::new(),
+                    },
+                ));
+            }
+        }
+        Ok((entries, total_bytes))
+    })
+    .await
+    .map_err(|e| format!("scan files failed: {e}"))?
 }

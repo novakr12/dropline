@@ -8,6 +8,7 @@ use iced::widget::{Space, button, column, container, row, stack, text, text_inpu
 use iced::window;
 use iced::{Alignment, Element, Length, Padding};
 use std::path::PathBuf;
+use std::time::Instant;
 
 mod tabs;
 
@@ -113,7 +114,36 @@ fn progress_bar<'a>(
         .into()
 }
 
-fn transfer_card<'a>(prog: &'a TransferProgress, palette: Palette) -> Element<'a, Message> {
+fn format_speed_eta(bytes_done: u64, bytes_total: u64, started: Instant) -> Option<String> {
+    let elapsed = started.elapsed().as_secs_f64();
+    if elapsed < 0.35 || bytes_done == 0 {
+        return None;
+    }
+    let rate = bytes_done as f64 / elapsed;
+    if rate < 1.0 {
+        return None;
+    }
+    let speed = format!("{}/s", format_bytes(rate as u64));
+    if bytes_total > bytes_done {
+        let eta_secs = ((bytes_total - bytes_done) as f64 / rate).ceil() as u64;
+        let eta = if eta_secs >= 3600 {
+            format!("{}h {}m", eta_secs / 3600, (eta_secs % 3600) / 60)
+        } else if eta_secs >= 60 {
+            format!("{}m {}s", eta_secs / 60, eta_secs % 60)
+        } else {
+            format!("{eta_secs}s")
+        };
+        Some(format!("{speed} · {eta} left"))
+    } else {
+        Some(speed)
+    }
+}
+
+fn transfer_card<'a>(
+    prog: &'a TransferProgress,
+    started: Option<Instant>,
+    palette: Palette,
+) -> Element<'a, Message> {
     let several = prog.files_total > 1;
     let ratio = prog.fraction();
     let sending = prog.direction == TransferDirection::Send;
@@ -158,13 +188,23 @@ fn transfer_card<'a>(prog: &'a TransferProgress, palette: Palette) -> Element<'a
         )
     };
 
+    let speed_eta = if !prog.is_over() {
+        started.and_then(|s| format_speed_eta(prog.bytes_done, prog.bytes_total, s))
+    } else {
+        None
+    };
+
     let mut header_row = row![
         text(title).size(12).color(palette.text),
         Space::new().width(Length::Fill),
-        text(size_text).size(11).color(palette.muted),
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+
+    if let Some(meta) = speed_eta {
+        header_row = header_row.push(text(meta).size(11).color(palette.muted));
+    }
+    header_row = header_row.push(text(size_text).size(11).color(palette.muted));
 
     if prog.is_over() {
         if !prog.saved.is_empty() {
@@ -175,6 +215,13 @@ fn transfer_card<'a>(prog: &'a TransferProgress, palette: Palette) -> Element<'a
                 .padding([1, 6])
                 .style(theme::subtle_button(palette))
                 .on_press(Message::DismissTransfer),
+        );
+    } else {
+        header_row = header_row.push(
+            button(text("Cancel").size(11))
+                .padding([2, 8])
+                .style(theme::danger_button(palette))
+                .on_press(Message::CancelTransfer(prog.transfer_id.clone())),
         );
     }
 
@@ -456,23 +503,49 @@ impl DroplineApp {
                     .style(theme::primary_button(palette))
                     .on_press(Message::RespondRequest(id, true)),
             );
-            col = col.push(
-                container(
-                    row![
-                        column![
-                            text(&req.peer_name).size(13).color(palette.text),
-                            text(detail).size(11).color(palette.muted),
-                        ]
-                        .width(Length::Fill)
-                        .spacing(2),
-                        actions,
+            let mut banner_body = column![
+                row![
+                    column![
+                        text(&req.peer_name).size(13).color(palette.text),
+                        text(detail).size(11).color(palette.muted),
                     ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .padding([10, 12])
-                .width(Length::Fill)
-                .style(theme::banner_box(palette)),
+                    .width(Length::Fill)
+                    .spacing(2),
+                    actions,
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+            ]
+            .spacing(6);
+
+            if matches!(req.kind, PendingKind::FileOffer { .. })
+                && !self.cfg.recent_save_dirs.is_empty()
+            {
+                let mut recent_row = row![text("Recent:").size(10).color(palette.muted)]
+                    .spacing(6)
+                    .align_y(Alignment::Center);
+                for dir in &self.cfg.recent_save_dirs {
+                    let label = dir
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| dir.display().to_string());
+                    recent_row = recent_row.push(
+                        button(text(label).size(10))
+                            .padding([2, 7])
+                            .style(theme::subtle_button(palette))
+                            .on_press(Message::RequestSaveDirPicked(id, Some(dir.clone()))),
+                    );
+                }
+                banner_body = banner_body.push(recent_row);
+            }
+
+            col = col.push(
+                container(banner_body)
+                    .padding([10, 12])
+                    .width(Length::Fill)
+                    .style(theme::banner_box(palette)),
             );
         }
         Some(col.into())

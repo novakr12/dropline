@@ -468,13 +468,28 @@ impl Connection {
             saved: Vec::new(),
             backup,
         };
-        let received = if streamed_hashes {
-            self.receive_files_streamed(&files, dest_dir, backup, &transfer_id, &progress)
-                .await
-        } else {
-            self.receive_files(&files, dest_dir, backup, &progress)
-                .await
+        let mut cancel_rx = self.state.register_transfer(&transfer_id).await;
+        let received = {
+            let fut = async {
+                if streamed_hashes {
+                    self.receive_files_streamed(&files, dest_dir, backup, &transfer_id, &progress)
+                        .await
+                } else {
+                    self.receive_files(&files, dest_dir, backup, &progress)
+                        .await
+                }
+            };
+            tokio::select! {
+                biased;
+                () = super::wait_cancelled(&mut cancel_rx) => {
+                    remove_abandoned_parts(dest_dir).await;
+                    self.emit_receive_failure(&files, &progress, "Transfer cancelled");
+                    Err("Transfer cancelled".to_string())
+                }
+                r = fut => r,
+            }
         };
+        self.state.unregister_transfer(&transfer_id).await;
         let saved = match received {
             Ok(saved) => saved,
             Err(reason) => {

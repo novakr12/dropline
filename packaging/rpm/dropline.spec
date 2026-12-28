@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.21
+Version:        0.1.22
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -84,6 +84,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Mon Dec 28 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.22-1
+- Add cancel transfer, transfer speed/ETA, Send folder button, and recent Save to folders
+
 * Mon Dec 28 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.21-1
 - Add per-transfer Save to folder option
 

@@ -57,6 +57,26 @@ impl DroplineApp {
                 Task::none()
             }
             NodeEvent::TransferUpdated(prog) => {
+                if !prog.is_over() {
+                    if prog.bytes_done > 0 {
+                        let same_id = self
+                            .transfer_started
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == &prog.transfer_id);
+                        if !same_id {
+                            self.transfer_started =
+                                Some((prog.transfer_id.clone(), Instant::now()));
+                        }
+                    } else if self
+                        .transfer_started
+                        .as_ref()
+                        .is_some_and(|(id, _)| id != &prog.transfer_id)
+                    {
+                        self.transfer_started = None;
+                    }
+                } else {
+                    self.transfer_started = None;
+                }
                 if !prog.finished || prog.is_over() {
                     self.active_transfer = Some(prog);
                 }
@@ -330,14 +350,17 @@ impl DroplineApp {
             return Task::none();
         }
         self.pending.retain(|r| r.id != id);
+        self.cfg.record_recent_save_dir(dir.clone());
+        let save_task = self.save_config(None);
         let node = self.node.clone();
-        Task::perform(
+        let respond_task = Task::perform(
             async move {
                 node.respond_request_to(id, dir.clone()).await;
                 Ok(format!("Saving to {}", dir.display()))
             },
             Message::ActionDone,
-        )
+        );
+        Task::batch([save_task, respond_task])
     }
 
     pub(super) fn on_copy_pairing_uri(&mut self) -> Task<Message> {

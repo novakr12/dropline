@@ -20,6 +20,10 @@ impl DroplineApp {
             row![
                 text(drop_text).size(13).color(palette.text),
                 Space::new().width(Length::Fill),
+                button(text("Send Folder").size(12))
+                    .padding([6, 12])
+                    .style(theme::subtle_button(palette))
+                    .on_press(Message::PickFolderToSend),
                 button(text("Send Files").size(12))
                     .padding([6, 12])
                     .style(theme::primary_button(palette))
@@ -164,7 +168,12 @@ impl DroplineApp {
         );
 
         if let Some(ref prog) = self.active_transfer {
-            col = col.push(transfer_card(prog, palette));
+            let started = self
+                .transfer_started
+                .as_ref()
+                .filter(|(id, _)| id == &prog.transfer_id)
+                .map(|(_, t)| *t);
+            col = col.push(transfer_card(prog, started, palette));
         }
 
         let quick_bar = container(
