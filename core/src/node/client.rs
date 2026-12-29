@@ -283,16 +283,24 @@ impl DroplineNode {
         if paths.is_empty() {
             return Err("no files selected".to_string());
         }
-        let (peer_name, _) = self.resolve_peer_endpoints(peer_fp).await?;
+        let peer = self.resolve_peer_endpoints(peer_fp).await;
+        let peer_name = peer
+            .as_ref()
+            .map_or_else(|_| "Unknown device".to_string(), |(name, _)| name.clone());
         let transfer_id = format!("{:x}-{}", unix_now_ms(), self.inner.next_uid());
         let files_total = paths.len();
-        let mut cancel_rx = self.inner.register_transfer(&transfer_id).await;
-        let res = tokio::select! {
-            biased;
-            () = super::wait_cancelled(&mut cancel_rx) => Err("Transfer cancelled".to_string()),
-            r = self.send_files_inner(peer_fp, paths, transfer_id.clone(), peer_name.clone()) => r,
+        let res = if let Err(err) = peer {
+            Err(err)
+        } else {
+            let mut cancel_rx = self.inner.register_transfer(&transfer_id).await;
+            let res = tokio::select! {
+                biased;
+                () = super::wait_cancelled(&mut cancel_rx) => Err("Transfer cancelled".to_string()),
+                r = self.send_files_inner(peer_fp, paths, transfer_id.clone(), peer_name.clone()) => r,
+            };
+            self.inner.unregister_transfer(&transfer_id).await;
+            res
         };
-        self.inner.unregister_transfer(&transfer_id).await;
         if let Err(err) = &res {
             self.inner
                 .emit(NodeEvent::TransferUpdated(TransferProgress {

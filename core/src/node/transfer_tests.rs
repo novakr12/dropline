@@ -222,6 +222,24 @@ async fn cut_connection_leaves_nothing_behind_and_is_reported() {
 }
 
 #[tokio::test]
+async fn sending_to_a_device_that_was_unpaired_is_reported_as_a_failed_transfer() {
+    let (sender, receiver) = paired("unpaired").await;
+    let file = sender.file("outbox", "note.txt", b"hello");
+    sender
+        .node
+        .inner
+        .update_peers(|store| {
+            store.remove_by_fp(&receiver.fp());
+        })
+        .await
+        .unwrap();
+    let mut events = sender.node.subscribe();
+    let result = sender.node.send_files(&receiver.fp(), vec![file]).await;
+    assert_eq!(result, Err("peer not found".to_string()));
+    assert_eq!(transfer_error(&mut events).await, "peer not found");
+}
+
+#[tokio::test]
 async fn sender_is_told_why_the_receiver_could_not_save() {
     let (sender, receiver) = paired("unwritable").await;
     let blocker = receiver.file("", "not-a-folder", b"");
