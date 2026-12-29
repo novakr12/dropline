@@ -88,6 +88,25 @@ impl TrustedPeer {
         true
     }
 
+    /// True when the two peers advertise at least one identical address. Used to recognise a
+    /// device that was reinstalled (and so has a brand new fingerprint) at an address we already
+    /// know it by.
+    pub fn shares_address_with(&self, other: &TrustedPeer) -> bool {
+        fn addrs(peer: &TrustedPeer) -> impl Iterator<Item = &str> {
+            [
+                &peer.lan_ip,
+                &peer.direct_ip,
+                &peer.tailscale_ip,
+                &peer.magic_dns,
+            ]
+            .into_iter()
+            .filter_map(|a| a.as_deref())
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+        }
+        addrs(self).any(|mine| addrs(other).any(|theirs| mine.eq_ignore_ascii_case(theirs)))
+    }
+
     pub fn endpoints(&self) -> Vec<PeerEndpoint> {
         let mut out = Vec::new();
         if let Some(ip) = self.lan_ip.as_deref().filter(|s| !s.is_empty()) {
@@ -163,6 +182,34 @@ impl PeerStore {
         } else {
             self.peers.push(peer);
         }
+    }
+
+    /// Store a freshly paired peer, first dropping any entry that is clearly the same physical
+    /// device paired before a reinstall (new fingerprint, same name + OS, shared address) so the
+    /// peer list does not grow a duplicate every time a device is set up again. Returns the
+    /// fingerprints that were evicted.
+    pub fn upsert_paired(&mut self, peer: TrustedPeer) -> Vec<String> {
+        let stale: Vec<String> = self
+            .peers
+            .iter()
+            .filter(|existing| {
+                !existing.fingerprint.eq_ignore_ascii_case(&peer.fingerprint)
+                    && existing.os == peer.os
+                    && existing.port == peer.port
+                    && existing.name.trim().eq_ignore_ascii_case(peer.name.trim())
+                    && existing.shares_address_with(&peer)
+            })
+            .map(|existing| existing.fingerprint.clone())
+            .collect();
+        if !stale.is_empty() {
+            self.peers.retain(|p| {
+                !stale
+                    .iter()
+                    .any(|fp| fp.eq_ignore_ascii_case(&p.fingerprint))
+            });
+        }
+        self.upsert(peer);
+        stale
     }
 
     pub fn remove_by_fp(&mut self, fp: &str) -> bool {
@@ -248,6 +295,145 @@ mod tests {
         assert_eq!(names, vec!["config.json".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn peer(fp: &str, name: &str, os: OsKind, lan: Option<&str>) -> TrustedPeer {
+        TrustedPeer {
+            device_id: fp[..16].to_string(),
+            name: name.to_string(),
+            os,
+            fingerprint: fp.to_string(),
+            lan_ip: lan.map(str::to_string),
+            direct_ip: None,
+            tailscale_ip: None,
+            magic_dns: None,
+            port: 5000,
+            paired_at_ms: 1,
+        }
+    }
+
+    #[test]
+    fn reinstalled_device_replaces_its_stale_entry() {
+        let old_fp = "aaaaaaaaaaaaaaaa1111111111111111";
+        let new_fp = "bbbbbbbbbbbbbbbb2222222222222222";
+        let mut store = PeerStore::default();
+        store.upsert(peer(
+            old_fp,
+            "Pixel 9",
+            OsKind::Android,
+            Some("192.168.1.42"),
+        ));
+        // A second device on the same LAN must survive the re-pair.
+        store.upsert(peer(
+            "cccccccccccccccc3333333333333333",
+            "Office PC",
+            OsKind::Windows,
+            Some("192.168.1.7"),
+        ));
+
+        let removed = store.upsert_paired(peer(
+            new_fp,
+            "Pixel 9",
+            OsKind::Android,
+            Some("192.168.1.42"),
+        ));
+
+        assert_eq!(removed, vec![old_fp.to_string()]);
+        assert_eq!(store.peers.len(), 2);
+        assert!(store.find_by_fp(old_fp).is_none());
+        assert!(store.find_by_fp(new_fp).is_some());
+        assert!(
+            store
+                .find_by_fp("cccccccccccccccc3333333333333333")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn reinstalled_device_is_recognised_by_its_tailscale_address() {
+        let old_fp = "dddddddddddddddd4444444444444444";
+        let new_fp = "eeeeeeeeeeeeeeee5555555555555555";
+        let mut store = PeerStore::default();
+        let mut old = peer(old_fp, "Laptop", OsKind::Linux, None);
+        old.tailscale_ip = Some("100.64.0.9".to_string());
+        store.upsert(old);
+
+        let mut fresh = peer(new_fp, "Laptop", OsKind::Linux, None);
+        fresh.tailscale_ip = Some("100.64.0.9".to_string());
+        let removed = store.upsert_paired(fresh);
+
+        assert_eq!(removed, vec![old_fp.to_string()]);
+        assert_eq!(store.peers.len(), 1);
+        assert!(store.find_by_fp(new_fp).is_some());
+    }
+
+    #[test]
+    fn same_name_and_os_on_different_addresses_are_kept() {
+        let mut store = PeerStore::default();
+        store.upsert(peer(
+            "1111111111111111aaaaaaaaaaaaaaaa",
+            "Pixel 9",
+            OsKind::Android,
+            Some("192.168.1.42"),
+        ));
+
+        let removed = store.upsert_paired(peer(
+            "2222222222222222bbbbbbbbbbbbbbbb",
+            "Pixel 9",
+            OsKind::Android,
+            Some("192.168.4.77"),
+        ));
+
+        assert!(removed.is_empty());
+        assert_eq!(store.peers.len(), 2);
+    }
+
+    #[test]
+    fn same_address_with_different_os_or_name_is_not_replaced() {
+        let mut store = PeerStore::default();
+        store.upsert(peer(
+            "3333333333333333cccccccccccccccc",
+            "Pixel 9",
+            OsKind::Android,
+            Some("192.168.1.42"),
+        ));
+
+        // Different OS at the same address.
+        let removed = store.upsert_paired(peer(
+            "4444444444444444dddddddddddddddd",
+            "Pixel 9",
+            OsKind::Linux,
+            Some("192.168.1.42"),
+        ));
+        assert!(removed.is_empty());
+        assert_eq!(store.peers.len(), 2);
+
+        // Different name at the same address.
+        let removed = store.upsert_paired(peer(
+            "5555555555555555eeeeeeeeeeeeeeee",
+            "Chromebook",
+            OsKind::Android,
+            Some("192.168.1.42"),
+        ));
+        assert!(removed.is_empty());
+        assert_eq!(store.peers.len(), 3);
+    }
+
+    #[test]
+    fn repairing_same_fingerprint_keeps_one_entry() {
+        let fp = "6666666666666666ffffffffffffffff";
+        let mut store = PeerStore::default();
+        store.upsert(peer(fp, "Pixel 9", OsKind::Android, Some("192.168.1.42")));
+
+        let removed =
+            store.upsert_paired(peer(fp, "Pixel 9", OsKind::Android, Some("192.168.1.43")));
+
+        assert!(removed.is_empty());
+        assert_eq!(store.peers.len(), 1);
+        assert_eq!(
+            store.find_by_fp(fp).and_then(|p| p.lan_ip.as_deref()),
+            Some("192.168.1.43")
+        );
     }
 
     fn save_dir(name: &str) -> PathBuf {

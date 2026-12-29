@@ -252,9 +252,16 @@ impl DroplineNode {
         if let Ok(ip) = peer_ip {
             trusted.remember_address(ip);
         }
+        let mut stale = Vec::new();
         self.inner
-            .update_peers(|store| store.upsert(trusted.clone()))
+            .update_peers(|store| stale = store.upsert_paired(trusted.clone()))
             .await?;
+        if !stale.is_empty() {
+            let mut live = self.inner.discovered.write().await;
+            for fp in &stale {
+                live.remove(&fp.to_ascii_lowercase());
+            }
+        }
 
         self.inner.emit_activity(
             &name,

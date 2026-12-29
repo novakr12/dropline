@@ -355,7 +355,17 @@ impl Connection {
                 paired_at_ms: unix_now_ms(),
             };
             peer.remember_address(self.remote_addr.ip());
-            let _ = self.state.update_peers(|store| store.upsert(peer)).await;
+            let mut stale = Vec::new();
+            let _ = self
+                .state
+                .update_peers(|store| stale = store.upsert_paired(peer))
+                .await;
+            if !stale.is_empty() {
+                let mut live = self.state.discovered.write().await;
+                for fp in &stale {
+                    live.remove(&fp.to_ascii_lowercase());
+                }
+            }
             self.state.emit_activity(
                 &name,
                 ActivityKind::Paired,
