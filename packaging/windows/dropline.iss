@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.1.23"
+  #define AppVersion "0.1.24"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\..\dist\windows\dropline"
