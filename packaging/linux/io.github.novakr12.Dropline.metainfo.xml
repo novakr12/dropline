@@ -26,6 +26,11 @@
   </categories>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.1.23" date="2026-12-29">
+      <description>
+        <p>Bug fixes and small improvements.</p>
+      </description>
+    </release>
     <release version="0.1.22" date="2026-12-28">
       <description>
         <ul>
