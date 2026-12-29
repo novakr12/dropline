@@ -542,12 +542,17 @@ impl DroplineNode {
         .await
         .map_err(|_| "peer stopped receiving".to_string())??;
         Self::expect_ack(&mut tls, "clipboard push").await?;
-        self.inner.emit_activity(
+        let text = match payload {
+            ClipboardPayload::Text(s) => Some(s.as_str()),
+            ClipboardPayload::ImagePng(_) => None,
+        };
+        self.inner.emit_activity_with_text(
             &peer_name,
             ActivityKind::ClipboardSent,
             payload.preview(),
             format!("via {}", link.label()),
             Vec::new(),
+            text,
         );
         Ok(link)
     }
@@ -557,12 +562,13 @@ impl DroplineNode {
         let (peer_name, mut tls, link) = self.connect_paired(peer_fp).await?;
         write_envelope(&mut tls, &Envelope::OpenUrl { url: clean.clone() }).await?;
         Self::expect_ack(&mut tls, "URL push").await?;
-        self.inner.emit_activity(
+        self.inner.emit_activity_with_text(
             &peer_name,
             ActivityKind::UrlSent,
-            clean,
+            clean.clone(),
             format!("via {}", link.label()),
             Vec::new(),
+            Some(clean.as_str()),
         );
         Ok(link)
     }
@@ -581,12 +587,13 @@ impl DroplineNode {
         )
         .await?;
         Self::expect_ack(&mut tls, "note push").await?;
-        self.inner.emit_activity(
+        self.inner.emit_activity_with_text(
             &peer_name,
             ActivityKind::NoteSent,
-            clean,
+            clean.clone(),
             format!("via {}", link.label()),
             Vec::new(),
+            Some(clean.as_str()),
         );
         Ok(link)
     }

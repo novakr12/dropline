@@ -258,6 +258,9 @@ pub struct ActivityItem {
     pub summary: String,
     pub detail: String,
     pub paths: Vec<PathBuf>,
+    /// Untruncated text behind `summary` (clipboard text, note, or link), when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_text: Option<String>,
 }
 
 pub fn default_hostname() -> String {

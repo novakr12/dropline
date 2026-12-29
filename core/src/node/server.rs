@@ -1,4 +1,6 @@
-use super::{ApprovalOutcome, NodeEvent, PendingKind, PendingRequest, SharedState};
+use super::{
+    ApprovalOutcome, NodeEvent, PendingKind, PendingRequest, SharedState, cap_activity_text,
+};
 use crate::clipboard::{ClipboardPayload, write_clipboard_async};
 use crate::config::{Config, TrustedPeer};
 use crate::identity::{pair_commitment, random_nonce, sas_code};
@@ -796,6 +798,10 @@ impl Connection {
             ClipboardKind::ImagePng => ClipboardPayload::ImagePng(buf),
         };
         let preview = payload.preview();
+        let text = match &payload {
+            ClipboardPayload::Text(s) => Some(cap_activity_text(s)),
+            ClipboardPayload::ImagePng(_) => None,
+        };
         self.state
             .clipboard_guard
             .lock()
@@ -805,12 +811,13 @@ impl Connection {
             Ok(()) => {
                 self.state.clipboard_guard.lock().await.received_image =
                     kind == ClipboardKind::ImagePng;
-                self.state.emit_activity(
+                self.state.emit_activity_with_text(
                     &peer.name,
                     ActivityKind::ClipboardReceived,
                     preview,
                     "synced".to_string(),
                     Vec::new(),
+                    text.as_deref(),
                 );
                 self.send_ack(true, None).await?;
             }
@@ -832,12 +839,13 @@ impl Connection {
                     return Ok(());
                 }
                 let cfg = self.state.config.read().await.clone();
-                self.state.emit_activity(
+                self.state.emit_activity_with_text(
                     &peer.name,
                     ActivityKind::UrlReceived,
                     clean.clone(),
                     "opened".to_string(),
                     Vec::new(),
+                    Some(clean.as_str()),
                 );
                 if cfg.notifications {
                     send_notification(&format!("Link from {}", peer.name), &clean);

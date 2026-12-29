@@ -33,10 +33,29 @@ use tokio_rustls::client::TlsStream;
 const STOP_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_INBOUND_CONNECTIONS: usize = 32;
+/// Cap on the untruncated text kept with an activity item, so one huge clipboard or note cannot
+/// bloat the event channel and the activity list. Truncation happens on a char boundary.
+const MAX_ACTIVITY_TEXT_BYTES: usize = 131_072;
 /// Hard cap on approval prompts that may wait for the user at once, and the per-device cap on top
 /// of it. Untrusted peers can open as many connections as they like, so without a cap a flood of
 /// pairing or file offers would bury the real prompt.
 const MAX_PENDING_APPROVALS: usize = 4;
+
+/// Shorten `text` to at most [`MAX_ACTIVITY_TEXT_BYTES`] bytes without splitting a character,
+/// marking the cut with an ellipsis.
+pub(crate) fn cap_activity_text(text: &str) -> String {
+    if text.len() <= MAX_ACTIVITY_TEXT_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_ACTIVITY_TEXT_BYTES - '…'.len_utf8();
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + '…'.len_utf8());
+    out.push_str(&text[..end]);
+    out.push('…');
+    out
+}
 
 #[derive(Debug, Clone)]
 pub enum PendingKind {
@@ -174,6 +193,20 @@ impl SharedState {
         detail: String,
         paths: Vec<PathBuf>,
     ) {
+        self.emit_activity_with_text(peer_name, kind, summary, detail, paths, None);
+    }
+
+    /// Same as [`Self::emit_activity`], but also keeps the untruncated text the summary was cut
+    /// from, so the UI can show it in full and copy all of it.
+    pub(crate) fn emit_activity_with_text(
+        &self,
+        peer_name: &str,
+        kind: ActivityKind,
+        summary: String,
+        detail: String,
+        paths: Vec<PathBuf>,
+        full_text: Option<&str>,
+    ) {
         let item = ActivityItem {
             id: self.next_uid(),
             timestamp_ms: unix_now_ms(),
@@ -182,6 +215,7 @@ impl SharedState {
             summary,
             detail,
             paths,
+            full_text: full_text.map(cap_activity_text),
         };
         self.emit(NodeEvent::ActivityAdded(item));
     }

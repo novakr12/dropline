@@ -85,6 +85,7 @@ pub enum Message {
     DismissTransfer,
     CopyPairingUri,
     CopyText(String),
+    ToggleActivityExpand(u64),
     OpenFile(PathBuf),
     OpenFolder(PathBuf),
     DismissToast,
@@ -162,6 +163,7 @@ pub struct DroplineApp {
     pub(super) transfer_started: Option<(String, Instant)>,
     pub(super) send_queue: std::collections::VecDeque<(String, Vec<PathBuf>)>,
     pub(super) activity: Vec<ActivityItem>,
+    pub(super) expanded_activity: std::collections::HashSet<u64>,
     pub(super) tailscale_self: Option<TailscaleSelf>,
     pub(super) pairing_uri: String,
     pub(super) qr_image: Option<image::Handle>,
@@ -208,6 +210,7 @@ impl DroplineApp {
             transfer_started: None,
             send_queue: std::collections::VecDeque::new(),
             activity: Vec::new(),
+            expanded_activity: std::collections::HashSet::new(),
             tailscale_self: None,
             pairing_uri: String::new(),
             qr_image: None,
@@ -449,6 +452,12 @@ impl DroplineApp {
                 }),
                 |r| Message::ActionDone(r.unwrap_or_else(|e| Err(e.to_string()))),
             ),
+            Message::ToggleActivityExpand(id) => {
+                if !self.expanded_activity.remove(&id) {
+                    self.expanded_activity.insert(id);
+                }
+                Task::none()
+            }
             Message::OpenFile(path) => self.on_open_file(path),
             Message::OpenFolder(path) => self.on_open_folder(path),
             Message::DismissToast => {

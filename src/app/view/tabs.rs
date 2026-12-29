@@ -219,24 +219,46 @@ impl DroplineApp {
         let mut list = column![].spacing(6);
         for item in &self.activity {
             let mut actions = row![].spacing(6);
-            if matches!(
-                item.kind,
-                ActivityKind::NoteReceived
-                    | ActivityKind::NoteSent
-                    | ActivityKind::UrlReceived
-                    | ActivityKind::UrlSent
-            ) {
+            let copy_text = item.full_text.as_deref().or_else(|| {
+                matches!(
+                    item.kind,
+                    ActivityKind::NoteReceived
+                        | ActivityKind::NoteSent
+                        | ActivityKind::UrlReceived
+                        | ActivityKind::UrlSent
+                )
+                .then_some(item.summary.as_str())
+            });
+            if let Some(full) = copy_text {
                 actions = actions.push(
                     button(text("Copy").size(11))
                         .padding([3, 8])
                         .style(theme::subtle_button(palette))
-                        .on_press(Message::CopyText(item.summary.clone())),
+                        .on_press(Message::CopyText(full.to_string())),
+                );
+            }
+            let expanded_full = item
+                .full_text
+                .as_deref()
+                .filter(|f| *f != item.summary.as_str());
+            let expanded = self.expanded_activity.contains(&item.id);
+            if expanded_full.is_some() {
+                actions = actions.push(
+                    button(text(if expanded { "Hide" } else { "Show" }).size(11))
+                        .padding([3, 8])
+                        .style(theme::subtle_button(palette))
+                        .on_press(Message::ToggleActivityExpand(item.id)),
                 );
             }
             if !item.paths.is_empty() {
                 let can_open = item.kind == ActivityKind::FileReceived;
                 actions = actions.push(open_buttons(&item.paths, can_open, palette));
             }
+
+            let body_text = match expanded_full {
+                Some(full) if expanded => full,
+                _ => item.summary.as_str(),
+            };
 
             list = list.push(
                 container(
@@ -251,7 +273,7 @@ impl DroplineApp {
                             ]
                             .spacing(6)
                             .align_y(Alignment::Center),
-                            text(&item.summary).size(12).color(palette.text),
+                            text(body_text).size(12).color(palette.text),
                         ]
                         .width(Length::Fill)
                         .spacing(3),
