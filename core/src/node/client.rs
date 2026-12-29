@@ -654,3 +654,88 @@ async fn collect_send_entries(
     .await
     .map_err(|e| format!("scan files failed: {e}"))?
 }
+
+#[cfg(test)]
+mod tests {
+    use super::collect_send_entries;
+    use crate::protocol::FileMeta;
+    use std::path::PathBuf;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "dropline-send-entries-{label}-{}-{}",
+            std::process::id(),
+            crate::unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn named(entries: &[(PathBuf, FileMeta)]) -> Vec<(String, u64)> {
+        let mut found: Vec<(String, u64)> = entries
+            .iter()
+            .map(|(_, meta)| (meta.rel_path.clone(), meta.size))
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[tokio::test]
+    async fn nested_folders_are_collected_with_forward_slash_paths_and_exact_bytes() {
+        let dir = temp_dir("nested");
+        let folder = dir.join("Folder");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::create_dir_all(folder.join("sub/deeper")).unwrap();
+        std::fs::write(folder.join("top.txt"), b"top").unwrap();
+        std::fs::write(folder.join("sub/file.txt"), b"nested").unwrap();
+        std::fs::write(folder.join("sub/deeper/deep.bin"), [7u8; 100]).unwrap();
+
+        let (entries, total_bytes) = collect_send_entries(std::slice::from_ref(&folder))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            named(&entries),
+            [
+                ("Folder/sub/deeper/deep.bin".to_string(), 100),
+                ("Folder/sub/file.txt".to_string(), 6),
+                ("Folder/top.txt".to_string(), 3),
+            ]
+        );
+        assert_eq!(total_bytes, 109);
+        for (path, meta) in &entries {
+            assert_eq!(std::fs::metadata(path).unwrap().len(), meta.size);
+            assert!(meta.rel_path.starts_with("Folder/"), "{}", meta.rel_path);
+            assert!(!meta.rel_path.contains('\\'), "{}", meta.rel_path);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn folders_holding_nothing_but_empty_folders_are_skipped_cleanly() {
+        let dir = temp_dir("empty");
+        let hollow = dir.join("Hollow");
+        std::fs::create_dir_all(hollow.join("deeper")).unwrap();
+        std::fs::create_dir_all(hollow.join("deeper/still-empty")).unwrap();
+
+        let (entries, total_bytes) = collect_send_entries(std::slice::from_ref(&hollow))
+            .await
+            .unwrap();
+
+        assert!(entries.is_empty(), "{entries:?}");
+        assert_eq!(total_bytes, 0);
+
+        // An empty folder next to a real file is skipped without hiding the file.
+        let mixed = dir.join("Mixed");
+        std::fs::create_dir_all(mixed.join("empty")).unwrap();
+        std::fs::write(mixed.join("one.txt"), b"12345").unwrap();
+        let (entries, total_bytes) = collect_send_entries(std::slice::from_ref(&mixed))
+            .await
+            .unwrap();
+
+        assert_eq!(named(&entries), [("Mixed/one.txt".to_string(), 5)]);
+        assert_eq!(total_bytes, 5);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

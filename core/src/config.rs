@@ -249,4 +249,67 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn save_dir(name: &str) -> PathBuf {
+        PathBuf::from("/saves").join(name)
+    }
+
+    #[test]
+    fn recent_save_dirs_are_deduplicated_and_newest_first() {
+        let mut cfg = Config::default();
+        for name in ["a", "b", "c"] {
+            cfg.record_recent_save_dir(save_dir(name));
+        }
+        assert_eq!(
+            cfg.recent_save_dirs,
+            [save_dir("c"), save_dir("b"), save_dir("a")]
+        );
+
+        // Picking an older folder again moves it to the front instead of adding a copy.
+        cfg.record_recent_save_dir(save_dir("a"));
+        cfg.record_recent_save_dir(save_dir("a"));
+        assert_eq!(
+            cfg.recent_save_dirs,
+            [save_dir("a"), save_dir("c"), save_dir("b")]
+        );
+
+        // The newest pick is still the first thing the save dialog offers.
+        cfg.record_recent_save_dir(save_dir("b"));
+        assert_eq!(
+            cfg.recent_save_dirs,
+            [save_dir("b"), save_dir("a"), save_dir("c")]
+        );
+    }
+
+    #[test]
+    fn recent_save_dirs_are_capped_at_five_entries() {
+        let mut cfg = Config::default();
+        for name in ["1", "2", "3", "4", "5", "6", "7"] {
+            cfg.record_recent_save_dir(save_dir(name));
+        }
+
+        assert_eq!(cfg.recent_save_dirs.len(), 5);
+        assert_eq!(
+            cfg.recent_save_dirs,
+            [
+                save_dir("7"),
+                save_dir("6"),
+                save_dir("5"),
+                save_dir("4"),
+                save_dir("3"),
+            ]
+        );
+        // Re-picking a folder that is still in the list moves it up without growing past the cap.
+        cfg.record_recent_save_dir(save_dir("4"));
+        assert_eq!(
+            cfg.recent_save_dirs,
+            [
+                save_dir("4"),
+                save_dir("7"),
+                save_dir("6"),
+                save_dir("5"),
+                save_dir("3"),
+            ]
+        );
+    }
 }

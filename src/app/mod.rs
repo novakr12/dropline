@@ -965,6 +965,68 @@ mod tests {
         clean_up(&node, dir);
     }
 
+    fn transfer_progress(transfer_id: &str, finished: bool) -> TransferProgress {
+        TransferProgress {
+            transfer_id: transfer_id.to_string(),
+            peer_name: "desktop".to_string(),
+            direction: dropline_core::TransferDirection::Send,
+            current_file: "photo.jpg".to_string(),
+            files_done: 0,
+            files_total: 1,
+            bytes_done: 0,
+            bytes_total: 1024,
+            file_bytes_done: 0,
+            file_bytes_total: 1024,
+            finished,
+            error: None,
+            saved: Vec::new(),
+            backup: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_drop_waits_for_the_running_transfer_and_then_starts() {
+        let (mut app, node, dir) = hidden_app("send-queue").await;
+        app.selected_fp = Some("desktop".into());
+
+        // With nothing in flight the drop starts straight away and nothing is queued.
+        let task = app.send_files_task(vec![PathBuf::from("/tmp/first.bin")]);
+        assert_eq!(task.units(), 1);
+        assert!(app.send_queue.is_empty(), "{:?}", app.send_queue);
+
+        // While a transfer is running, a second drop is queued behind it instead.
+        app.active_transfer = Some(transfer_progress("running", false));
+        let queued = vec![PathBuf::from("/tmp/second.bin")];
+        let task = app.send_files_task(queued.clone());
+        assert_eq!(task.units(), 0);
+        assert_eq!(
+            app.send_queue,
+            std::collections::VecDeque::from([("desktop".to_string(), queued)])
+        );
+        assert_eq!(
+            app.toast,
+            Some(("Queued transfer (1 waiting)".to_string(), false))
+        );
+
+        // Progress on the running transfer leaves the queue untouched.
+        let mut running = transfer_progress("running", false);
+        running.bytes_done = 512;
+        running.file_bytes_done = 512;
+        assert_eq!(app.on_transfer_updated(running).units(), 0);
+        assert_eq!(app.send_queue.len(), 1);
+
+        // Finishing it pops the queued drop and starts it.
+        let task = app.on_transfer_updated(transfer_progress("running", true));
+        assert_eq!(task.units(), 1);
+        assert!(app.send_queue.is_empty(), "{:?}", app.send_queue);
+        assert_eq!(
+            app.active_transfer.as_ref().map(|t| t.transfer_id.as_str()),
+            Some("running")
+        );
+
+        clean_up(&node, dir);
+    }
+
     #[test]
     fn only_paired_devices_are_chosen_automatically() {
         assert_eq!(

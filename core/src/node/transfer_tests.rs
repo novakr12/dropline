@@ -160,6 +160,43 @@ async fn empty_large_and_same_named_files_all_arrive_intact() {
 }
 
 #[tokio::test]
+async fn cancelling_a_transfer_stops_it_and_leaves_no_part_files() {
+    let (sender, receiver) = paired("cancel").await;
+    let mut events = sender.node.subscribe();
+    let big = sender.file("out", "movie.bin", &pattern(8 * 1024 * 1024));
+    let node = sender.node.clone();
+    let fp = receiver.fp();
+    let sending = tokio::spawn(async move { node.send_files(&fp, vec![big]).await });
+
+    let transfer_id = tokio::time::timeout(WAIT, async {
+        loop {
+            if let NodeEvent::TransferUpdated(progress) = events.recv().await.unwrap() {
+                return progress.transfer_id;
+            }
+        }
+    })
+    .await
+    .expect("the transfer never started");
+
+    assert!(sender.node.cancel_transfer(&transfer_id).await);
+    let error = sending.await.unwrap().unwrap_err();
+    assert!(error.contains("cancelled"), "{error}");
+
+    // The receiver notices the dropped connection and removes whatever it staged.
+    tokio::time::timeout(WAIT, async {
+        while names_in(&receiver.downloads())
+            .iter()
+            .any(|name| name.ends_with(".part"))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a .part file was left behind");
+    assert_eq!(names_in(&receiver.downloads()), [""; 0]);
+}
+
+#[tokio::test]
 async fn cut_connection_leaves_nothing_behind_and_is_reported() {
     let (sender, receiver) = paired("cut").await;
     let mut events = receiver.node.subscribe();
