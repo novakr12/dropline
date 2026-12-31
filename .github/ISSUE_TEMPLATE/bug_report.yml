@@ -1,0 +1,55 @@
+name: Bug report
+description: Report something that broke or behaves unexpectedly
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear summary of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See error
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: App version
+      placeholder: e.g. 0.1.21
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS, distro, and display server
+      placeholder: e.g. Fedora 45 (Wayland / GNOME), Arch (Hyprland), Windows 11
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      options:
+        - Fedora COPR
+        - APT (novakr12/packages)
+        - Arch pacman (novakr12/packages)
+        - AUR
+        - Nix Flake
+        - Flatpak
+        - Windows installer / portable
+        - Built from source
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots (optional)
+      description: Paste any terminal output, crash trace, or drag-and-drop screenshots here.
