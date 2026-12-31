@@ -68,6 +68,7 @@ pub fn random_nonce() -> Result<String, String> {
     Ok(crate::bytes_to_hex(&buf))
 }
 
+// Commits the initiator to its nonce before seeing the responder's so neither side can grind a SAS match.
 pub fn pair_commitment(initiator_fp: &str, responder_fp: &str, initiator_nonce: &str) -> String {
     sha256_hex(
         format!("dropline-pair-commit-v2:{initiator_fp}:{responder_fp}:{initiator_nonce}")

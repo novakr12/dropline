@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
 
+// Photo backups arrive as many separate transfers, so we group them per peer and close out
+// the summary notification after BACKUP_IDLE of quiet (or mark stalled after BACKUP_STALLED).
 const REFRESH: Duration = Duration::from_secs(1);
 const BACKUP_IDLE: Duration = Duration::from_secs(60);
 const BACKUP_STALLED: Duration = Duration::from_secs(600);

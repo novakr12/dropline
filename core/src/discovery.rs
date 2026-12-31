@@ -51,6 +51,7 @@ struct TsNode {
     online: Option<bool>,
 }
 
+// Prefer Tailscale IPv4 over IPv6 when both are present, falling back to the first address.
 fn pick_ipv4(ips: Option<&[String]>) -> Option<String> {
     let list = ips?;
     list.iter()
@@ -64,6 +65,7 @@ fn trim_dns_dot(raw: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+// Query `tailscale status --json` with a short timeout so a stopped daemon never stalls discovery.
 pub async fn query_tailscale_status() -> Option<(TailscaleSelf, Vec<TailscalePeer>)> {
     let mut cmd =
         tokio::process::Command::new(crate::own_folder::installed_program("tailscale").ok()?);

@@ -2,6 +2,8 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
+// On Windows, skip the app's own folder when searching PATH so a file dropped beside the exe
+// can't hijack external tools like tailscale.exe.
 pub fn installed_program(name: &str) -> io::Result<PathBuf> {
     if !cfg!(windows) {
         return Ok(PathBuf::from(name));
@@ -12,6 +14,7 @@ pub fn installed_program(name: &str) -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{name} is not installed")))
 }
 
+// Used on Windows to refuse saving received files into Dropline's own folder (prevents DLL planting).
 pub(crate) fn is_in_own_folder(target: &Path) -> bool {
     cfg!(windows) && own_folder().is_ok_and(|own| is_inside(&own, target))
 }

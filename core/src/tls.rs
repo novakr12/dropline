@@ -20,6 +20,8 @@ pub fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+// Accepts self-signed certs during the handshake; callers verify the peer's SHA-256 fingerprint
+// against paired devices right after connecting.
 #[derive(Debug)]
 struct SelfSignedServerVerifier {
     provider: Arc<CryptoProvider>,
@@ -75,6 +77,7 @@ impl ServerCertVerifier for SelfSignedServerVerifier {
     }
 }
 
+// Requires mutual TLS so every incoming peer presents a cert whose fingerprint we can check.
 #[derive(Debug)]
 struct SelfSignedClientVerifier {
     provider: Arc<CryptoProvider>,
