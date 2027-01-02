@@ -4,7 +4,7 @@ Packaging definitions for **Dropline** (`dropline`):
 
 - **Debian / Ubuntu (`.deb`)**: [`packaging/deb/build-deb.sh`](deb/build-deb.sh)
 - **Linux Binary Tarball (`.tar.gz`)**: [`packaging/linux/build-tarball.sh`](linux/build-tarball.sh)
-- **Systemd User Service**: [`packaging/linux/dropline.service`](linux/dropline.service)
+- **Systemd User Services**: [`packaging/linux/dropline.service`](linux/dropline.service) (desktop) and [`packaging/linux/dropline-headless.service`](linux/dropline-headless.service) (headless)
 - **Fedora COPR (`.spec` + SRPM)**: [`packaging/rpm/`](rpm/) and [`.copr/Makefile`](../.copr/Makefile)
 - **Arch AUR (`PKGBUILD` + `.SRCINFO`)**: [`packaging/aur/`](aur/)
 - **Windows Installer (Inno Setup 6)**: [`packaging/windows/dropline.iss`](windows/dropline.iss)
@@ -22,13 +22,27 @@ bash packaging/deb/build-deb.sh 0.1.0 target/release dist/linux
 bash packaging/linux/build-tarball.sh 0.1.0 target/release dist/linux
 ```
 
-## 2. Systemd User Service (Optional)
+## 2. Systemd User Services (Optional)
 
-Packages install `dropline.service` to `/usr/lib/systemd/user/dropline.service`. Enable it to start Dropline in the tray when you sign in (headless without a desktop):
+Packages install two user units under `/usr/lib/systemd/user/`:
 
-```bash
-systemctl --user enable --now dropline.service
-```
+- **Desktop session** (starts in the system tray when you sign in):
+
+  ```bash
+  systemctl --user enable --now dropline.service
+  ```
+
+- **Headless machine without a desktop** (runs the daemon without waiting for a graphical session):
+
+  ```bash
+  systemctl --user enable --now dropline-headless.service
+  ```
+
+  To start the headless service automatically at boot without an interactive login, also enable lingering for your user:
+
+  ```bash
+  loginctl enable-linger "$USER"
+  ```
 
 ## 3. Fedora COPR
 

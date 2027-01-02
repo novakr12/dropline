@@ -1,0 +1,11 @@
+[Unit]
+Description=Dropline LAN and Tailscale file drop daemon (headless)
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/dropline --daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

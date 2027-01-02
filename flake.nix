@@ -38,7 +38,7 @@
           ];
           dropline = pkgs.rustPlatform.buildRustPackage {
             pname = "dropline";
-            version = cargoToml.package.version;
+            version = cargoToml.workspace.package.version;
             src = self;
 
             cargoLock.lockFile = ./Cargo.lock;
@@ -61,6 +61,10 @@
               install -Dm644 packaging/linux/dropline.service \
                 "$out/lib/systemd/user/dropline.service"
               substituteInPlace "$out/lib/systemd/user/dropline.service" \
+                --replace-fail "/usr/bin/dropline" "$out/bin/dropline"
+              install -Dm644 packaging/linux/dropline-headless.service \
+                "$out/lib/systemd/user/dropline-headless.service"
+              substituteInPlace "$out/lib/systemd/user/dropline-headless.service" \
                 --replace-fail "/usr/bin/dropline" "$out/bin/dropline"
               install -Dm644 LICENSE "$out/share/licenses/dropline/LICENSE"
             '';

@@ -67,6 +67,8 @@ install -Dm644 packaging/linux/io.github.novakr12.Dropline.metainfo.xml \
   %{buildroot}%{_datadir}/metainfo/io.github.novakr12.Dropline.metainfo.xml
 install -Dm644 packaging/linux/dropline.service \
   %{buildroot}%{_userunitdir}/dropline.service
+install -Dm644 packaging/linux/dropline-headless.service \
+  %{buildroot}%{_userunitdir}/dropline-headless.service
 install -Dm644 assets/dropline.svg \
   %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
@@ -81,6 +83,7 @@ desktop-file-validate \
 %{_datadir}/applications/io.github.novakr12.Dropline.desktop
 %{_datadir}/metainfo/io.github.novakr12.Dropline.metainfo.xml
 %{_userunitdir}/dropline.service
+%{_userunitdir}/dropline-headless.service
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog

@@ -50,6 +50,8 @@ package() {
     "$pkgdir/usr/share/metainfo/io.github.novakr12.Dropline.metainfo.xml"
   install -Dm644 packaging/linux/dropline.service \
     "$pkgdir/usr/lib/systemd/user/dropline.service"
+  install -Dm644 packaging/linux/dropline-headless.service \
+    "$pkgdir/usr/lib/systemd/user/dropline-headless.service"
   install -Dm644 assets/dropline.svg \
     "$pkgdir/usr/share/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"

@@ -25,6 +25,8 @@ install -Dm644 "$repo_root/packaging/linux/io.github.novakr12.Dropline.metainfo.
   "$stage_root/usr/share/metainfo/io.github.novakr12.Dropline.metainfo.xml"
 install -Dm644 "$repo_root/packaging/linux/dropline.service" \
   "$stage_root/usr/lib/systemd/user/dropline.service"
+install -Dm644 "$repo_root/packaging/linux/dropline-headless.service" \
+  "$stage_root/usr/lib/systemd/user/dropline-headless.service"
 install -Dm644 "$repo_root/assets/dropline.svg" \
   "$stage_root/usr/share/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg"
 

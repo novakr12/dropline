@@ -11,7 +11,7 @@ Fast, local-first cross-device file drop, clipboard sync, and link/note pusher o
 ## Features
 
 - **Zero-cloud mutual TLS** (1.3, or 1.2 with Android 9 and older) with pinned self-signed device certificates and 6-digit SAS pairing codes
-- **Dual-path discovery**: automatic mDNS (`_dropline._tcp.local.`) on LAN plus `tailscale status --json` peer probing with automatic LAN-first, Tailscale-fallback routing
+- **Dual-path discovery**: automatic mDNS (`_dropline._tcp.local.`) on LAN plus `tailscale status --json` peer probing (on port 42420 and this device's own port) with automatic LAN-first, Tailscale-fallback routing
 - **Works over other VPNs** such as WireGuard and ZeroTier: pair once using the device's VPN address and Dropline remembers it
 - **Chunked file streaming** with SHA-256 verification, path-traversal protection, atomic `.part` commits, and per-transfer **Save to…** folder selection (with recent folders) when auto-accept is off
 - **Photo backup** from Android: press **Back up now** on the phone to copy new camera photos and videos, plus any other photo folders you choose there, to `Photos/<phone name>/<year-month>/` in the download folder, or to a separate photo folder chosen in Settings
