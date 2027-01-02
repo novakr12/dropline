@@ -5,9 +5,11 @@ impl DroplineApp {
         &mut self,
         peers: Vec<DiscoveredPeer>,
         uri: String,
+        lan_ip: Option<String>,
         ts: Option<TailscaleSelf>,
     ) -> Task<Message> {
         self.peers = peers;
+        self.lan_ip = lan_ip;
         self.tailscale_self = ts;
         self.set_pairing_uri(uri);
         self.update_selection();
@@ -76,7 +78,7 @@ impl DroplineApp {
         self.tab = tab;
         self.tab_target = tab.index() as f32;
         self.last_frame = Some(Instant::now());
-        if tab == Tab::Pair && self.pairing_uri.is_empty() {
+        if tab == Tab::Pair {
             return self.refresh_uri_task();
         }
         Task::none()
@@ -376,14 +378,47 @@ impl DroplineApp {
                 return Task::none();
             }
         };
-        self.cfg.port = port;
-        self.cfg.device_name = self.device_name_input.clone();
-        let dir = self.download_dir_input.trim();
-        if !dir.is_empty() {
-            self.cfg.download_dir = PathBuf::from(dir);
+        let device_name = self.device_name_input.trim();
+        if device_name.is_empty() {
+            self.set_toast("Device name cannot be empty", true);
+            return Task::none();
         }
-        let photo_dir = self.photo_dir_input.trim();
-        self.cfg.photo_dir = (!photo_dir.is_empty()).then(|| PathBuf::from(photo_dir));
+        let download_dir_raw = self.download_dir_input.trim();
+        let download_dir = if download_dir_raw.is_empty() {
+            None
+        } else {
+            match dropline_core::config::resolve_user_dir(download_dir_raw) {
+                Ok(path) => Some(path),
+                Err(err) => {
+                    self.set_toast(err, true);
+                    return Task::none();
+                }
+            }
+        };
+        let photo_dir_raw = self.photo_dir_input.trim();
+        let photo_dir = if photo_dir_raw.is_empty() {
+            None
+        } else {
+            match dropline_core::config::resolve_user_dir(photo_dir_raw) {
+                Ok(path) => Some(path),
+                Err(err) => {
+                    self.set_toast(err, true);
+                    return Task::none();
+                }
+            }
+        };
+        self.cfg.port = port;
+        self.cfg.device_name = device_name.to_string();
+        self.device_name_input = self.cfg.device_name.clone();
+        if let Some(dir) = download_dir {
+            self.download_dir_input = dir.to_string_lossy().into_owned();
+            self.cfg.download_dir = dir;
+        }
+        self.photo_dir_input = photo_dir
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.cfg.photo_dir = photo_dir;
         self.save_config(Some("Settings saved"))
     }
 }

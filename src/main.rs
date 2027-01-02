@@ -8,12 +8,18 @@ mod tray;
 use dropline_core::clipboard::{ClipboardPayload, read_clipboard};
 use dropline_core::config::default_config_dir;
 use dropline_core::identity::render_qr_terminal;
-use dropline_core::node::{DroplineNode, NodeEvent, PendingKind, show_running_window};
+use dropline_core::node::{
+    DroplineNode, InstanceLock, NodeEvent, PendingKind, show_running_window,
+};
+#[cfg(not(target_os = "windows"))]
 use dropline_core::notify::send_notification;
 use dropline_core::{detect_local_ipv4, short_fingerprint};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const CLI_DISCOVERY_WAIT: Duration = Duration::from_secs(3);
+const CLI_PEERS_MIN_WAIT: Duration = Duration::from_millis(800);
 
 fn print_help() {
     println!(
@@ -54,25 +60,85 @@ fn split_to_flag(args: &[String]) -> (Vec<String>, Option<String>) {
     (rest, to)
 }
 
-async fn resolve_cli_peer(node: &DroplineNode, target: Option<&str>) -> Result<String, String> {
-    node.refresh_discovery();
-    tokio::time::sleep(Duration::from_millis(800)).await;
-    if let Some(q) = target {
-        if let Some(p) = node.find_peer(q).await {
-            return Ok(p.fingerprint);
+async fn wait_for_peer_update(
+    events: &mut tokio::sync::broadcast::Receiver<NodeEvent>,
+    deadline: Instant,
+) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return;
+    }
+    let slice = remaining.min(Duration::from_millis(100));
+    let _ = tokio::time::timeout(slice, async {
+        loop {
+            match events.recv().await {
+                Ok(NodeEvent::PeersUpdated(_))
+                | Err(tokio::sync::broadcast::error::RecvError::Lagged(_))
+                | Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Ok(_) => {}
+            }
         }
-        return Err(format!("peer '{q}' not found"));
+    })
+    .await;
+}
+
+async fn resolve_cli_peer(node: &DroplineNode, target: Option<&str>) -> Result<String, String> {
+    if let Some(q) = target {
+        if q.trim().is_empty() {
+            return Err(format!("peer '{q}' not found"));
+        }
+        if node.has_discovery() {
+            let mut events = node.subscribe();
+            node.refresh_discovery();
+            let deadline = Instant::now() + CLI_DISCOVERY_WAIT;
+            loop {
+                if let Some(p) = node.find_peer(q).await
+                    && p.online
+                {
+                    return Ok(p.fingerprint);
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                wait_for_peer_update(&mut events, deadline).await;
+            }
+        }
+        return node
+            .find_peer(q)
+            .await
+            .map(|p| p.fingerprint)
+            .ok_or_else(|| format!("peer '{q}' not found"));
+    }
+
+    let peers = node.list_peers().await;
+    if !peers.iter().any(|p| p.paired) {
+        return Err("no paired peer available (use --to <peer> or pair first)".to_string());
+    }
+    if let Some(p) = peers.iter().find(|p| p.paired && p.online) {
+        return Ok(p.fingerprint.clone());
+    }
+    if node.has_discovery() {
+        let mut events = node.subscribe();
+        node.refresh_discovery();
+        let deadline = Instant::now() + CLI_DISCOVERY_WAIT;
+        loop {
+            let peers = node.list_peers().await;
+            if let Some(p) = peers.iter().find(|p| p.paired && p.online) {
+                return Ok(p.fingerprint.clone());
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            wait_for_peer_update(&mut events, deadline).await;
+        }
     }
     let peers = node.list_peers().await;
-    if let Some(p) = peers
+    peers
         .iter()
         .find(|p| p.paired && p.online)
         .or_else(|| peers.iter().find(|p| p.paired))
-    {
-        Ok(p.fingerprint.clone())
-    } else {
-        Err("no paired peer available (use --to <peer> or pair first)".to_string())
-    }
+        .map(|p| p.fingerprint.clone())
+        .ok_or_else(|| "no paired peer available (use --to <peer> or pair first)".to_string())
 }
 
 fn has_desktop() -> bool {
@@ -93,6 +159,81 @@ fn close_own_console() {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn show_error_dialog(title: &str, body: &str) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let wide = |text: &str| -> Vec<u16> {
+        std::ffi::OsStr::new(text)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let title = wide(title);
+    let body = wide(body);
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            body.as_ptr(),
+            title.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct AppMutex(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl AppMutex {
+    fn create() -> Self {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateMutexW(
+                attributes: *const std::ffi::c_void,
+                initial_owner: i32,
+                name: *const u16,
+            ) -> windows_sys::Win32::Foundation::HANDLE;
+        }
+        // Must match AppMutex in packaging/windows/dropline.iss so the installer and
+        // uninstaller detect a running tray instance.
+        let name: Vec<u16> = std::ffi::OsStr::new("DroplineAppMutex")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        Self(handle)
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for AppMutex {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn report_startup_error(hidden: bool, err: &str) -> String {
+    let hint = if cfg!(target_os = "windows") {
+        "If Dropline is already running in the background, quit it from the system tray first."
+    } else {
+        "If Dropline is already running in the background, stop it first \
+         (systemctl --user stop dropline)."
+    };
+    if !hidden {
+        #[cfg(target_os = "windows")]
+        show_error_dialog("Dropline could not start", &format!("{err}\n\n{hint}"));
+        #[cfg(not(target_os = "windows"))]
+        send_notification("Dropline could not start", &format!("{err}. {hint}"));
+    }
+    format!("{err}\n{hint}")
+}
+
 fn run_desktop(
     rt: &tokio::runtime::Runtime,
     config_dir: &Path,
@@ -100,6 +241,17 @@ fn run_desktop(
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     close_own_console();
+
+    let mut instance_lock = match InstanceLock::try_acquire(config_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            if !hidden && rt.block_on(show_running_window(config_dir)).is_ok() {
+                return Ok(());
+            }
+            return Err(report_startup_error(hidden, "Dropline is already running"));
+        }
+        Err(e) => return Err(report_startup_error(hidden, &e)),
+    };
 
     let started = rt.block_on(async {
         match DroplineNode::start(config_dir.to_path_buf(), None, true, true).await {
@@ -111,17 +263,12 @@ fn run_desktop(
             Err(e) => Err(e),
         }
     });
-    let Some((node, cfg)) = started.map_err(|e| {
-        let hint = "If Dropline is already running in the background, stop it first \
-                    (systemctl --user stop dropline).";
-        if !hidden {
-            send_notification("Dropline could not start", &format!("{e}. {hint}"));
-        }
-        format!("{e}\n{hint}")
-    })?
-    else {
+    let Some((node, cfg)) = started.map_err(|e| report_startup_error(hidden, &e))? else {
         return Ok(());
     };
+    let _ = instance_lock.record_port(node.local_addr().port());
+    #[cfg(target_os = "windows")]
+    let _app_mutex = AppMutex::create();
     let result = app::run_gui(node.clone(), cfg, hidden);
     rt.block_on(node.stop());
     result.map_err(|e| format!("GUI exited: {e}"))
@@ -171,7 +318,12 @@ fn main() {
 }
 
 async fn run_daemon(config_dir: PathBuf) -> Result<(), String> {
+    let mut instance_lock = InstanceLock::try_acquire(&config_dir)?
+        .ok_or_else(|| "Dropline is already running".to_string())?;
     let node = DroplineNode::start(config_dir, None, true, true).await?;
+    let _ = instance_lock.record_port(node.local_addr().port());
+    #[cfg(target_os = "windows")]
+    let _app_mutex = AppMutex::create();
     println!(
         "Dropline daemon listening on {} (fp {})",
         node.local_addr(),
@@ -291,8 +443,21 @@ async fn run_cli(config_dir: PathBuf, cmd: &str, args: &[String]) -> Result<(), 
         }
         "peers" => {
             let node = DroplineNode::start(config_dir, ephemeral, true, false).await?;
+            let mut events = node.subscribe();
             node.refresh_discovery();
-            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let started = Instant::now();
+            let deadline = started + CLI_DISCOVERY_WAIT;
+            loop {
+                let peers = node.list_peers().await;
+                let has_paired = peers.iter().any(|p| p.paired);
+                let all_paired_online = has_paired && peers.iter().all(|p| !p.paired || p.online);
+                if (started.elapsed() >= CLI_PEERS_MIN_WAIT && all_paired_online)
+                    || Instant::now() >= deadline
+                {
+                    break;
+                }
+                wait_for_peer_update(&mut events, deadline).await;
+            }
             let peers = node.list_peers().await;
             if peers.is_empty() {
                 println!("No peers discovered or paired yet.");
@@ -477,5 +642,84 @@ mod tests {
 
         node.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resolve_cli_peer_waits_for_slow_online_peer_instead_of_picking_offline() {
+        let dir_cli =
+            std::env::temp_dir().join(format!("dropline-cli-slow-{}", std::process::id()));
+        let dir_live =
+            std::env::temp_dir().join(format!("dropline-cli-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_cli);
+        let _ = std::fs::remove_dir_all(&dir_live);
+        std::fs::create_dir_all(&dir_cli).unwrap();
+        std::fs::create_dir_all(&dir_live).unwrap();
+
+        let live = DroplineNode::start(
+            dir_live.clone(),
+            Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let offline_fp = "aa".repeat(32);
+        let live_fp = live.identity().fingerprint.clone();
+        let store = PeerStore {
+            peers: vec![
+                TrustedPeer {
+                    device_id: offline_fp[..16].to_string(),
+                    name: "Alpha".to_string(),
+                    os: OsKind::Linux,
+                    fingerprint: offline_fp,
+                    lan_ip: Some("192.0.2.1".to_string()),
+                    direct_ip: None,
+                    tailscale_ip: None,
+                    magic_dns: None,
+                    port: 9,
+                    paired_at_ms: 0,
+                },
+                TrustedPeer {
+                    device_id: live_fp[..16].to_string(),
+                    name: "Zebra".to_string(),
+                    os: OsKind::Linux,
+                    fingerprint: live_fp.clone(),
+                    // Dead LAN address forces probe_trusted to time out (700 ms) before trying 127.0.0.1.
+                    lan_ip: Some("192.0.2.2".to_string()),
+                    direct_ip: Some("127.0.0.1".to_string()),
+                    tailscale_ip: None,
+                    magic_dns: None,
+                    port: live.local_addr().port(),
+                    paired_at_ms: 0,
+                },
+            ],
+        };
+        save_peers_to(&dir_cli, &store).unwrap();
+        save_config_to(
+            &dir_cli,
+            &Config {
+                download_dir: dir_cli.join("downloads"),
+                ..Config::default()
+            },
+        )
+        .unwrap();
+
+        let cli = DroplineNode::start(
+            dir_cli.clone(),
+            Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let chosen = resolve_cli_peer(&cli, None).await.unwrap();
+        assert_eq!(chosen, live_fp);
+
+        cli.shutdown();
+        live.shutdown();
+        let _ = std::fs::remove_dir_all(&dir_cli);
+        let _ = std::fs::remove_dir_all(&dir_live);
     }
 }

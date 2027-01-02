@@ -1,5 +1,22 @@
 use std::path::PathBuf;
 
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_PICK_FILES_SCRIPT: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; if ($d.ShowDialog() -eq 'OK') { $d.FileNames }";
+
+#[cfg(any(target_os = "windows", test))]
+const WINDOWS_PICK_FOLDER_SCRIPT: &str = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }";
+
+fn parse_dialog_paths(stdout: &[u8]) -> Vec<PathBuf> {
+    let text = String::from_utf8_lossy(stdout);
+    text.strip_prefix('\u{feff}')
+        .unwrap_or(&text)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
 pub async fn pick_files_dialog() -> Vec<PathBuf> {
     #[cfg(target_os = "linux")]
     {
@@ -14,19 +31,14 @@ pub async fn pick_files_dialog() -> Vec<PathBuf> {
     {
         tokio::task::spawn_blocking(|| {
             use std::os::windows::process::CommandExt;
-            let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.OpenFileDialog; $d.Multiselect = $true; if ($d.ShowDialog() -eq 'OK') { $d.FileNames }";
             if let Ok(program) = dropline_core::own_folder::installed_program("powershell")
                 && let Ok(out) = std::process::Command::new(program)
-                    .args(["-NoProfile", "-Command", script])
+                    .args(["-NoProfile", "-Command", WINDOWS_PICK_FILES_SCRIPT])
                     .creation_flags(dropline_core::CREATE_NO_WINDOW)
                     .output()
                 && out.status.success()
             {
-                return String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .map(|l| PathBuf::from(l.trim()))
-                    .collect();
+                return parse_dialog_paths(&out.stdout);
             }
             Vec::new()
         })
@@ -42,11 +54,7 @@ pub async fn pick_files_dialog() -> Vec<PathBuf> {
                 .output()
                 && out.status.success()
             {
-                return String::from_utf8_lossy(&out.stdout)
-                    .lines()
-                    .filter(|l| !l.trim().is_empty())
-                    .map(|l| PathBuf::from(l.trim()))
-                    .collect();
+                return parse_dialog_paths(&out.stdout);
             }
             Vec::new()
         })
@@ -75,22 +83,16 @@ pub async fn pick_folder_dialog(initial: PathBuf) -> Option<PathBuf> {
         let _ = initial;
         tokio::task::spawn_blocking(|| {
             use std::os::windows::process::CommandExt;
-            let script = "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }";
             let program = dropline_core::own_folder::installed_program("powershell").ok()?;
             let out = std::process::Command::new(program)
-                .args(["-NoProfile", "-Command", script])
+                .args(["-NoProfile", "-Command", WINDOWS_PICK_FOLDER_SCRIPT])
                 .creation_flags(dropline_core::CREATE_NO_WINDOW)
                 .output()
                 .ok()?;
             if !out.status.success() {
                 return None;
             }
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if path.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(path))
-            }
+            parse_dialog_paths(&out.stdout).into_iter().next()
         })
         .await
         .ok()
@@ -107,12 +109,7 @@ pub async fn pick_folder_dialog(initial: PathBuf) -> Option<PathBuf> {
             if !out.status.success() {
                 return None;
             }
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if path.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(path))
-            }
+            parse_dialog_paths(&out.stdout).into_iter().next()
         })
         .await
         .ok()
@@ -197,14 +194,7 @@ fn command_pick(program: &str, args: &[&str]) -> Option<Vec<PathBuf>> {
         .output()
         .ok()?;
     match out.status.code() {
-        Some(0) => Some(
-            String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(PathBuf::from)
-                .collect(),
-        ),
+        Some(0) => Some(parse_dialog_paths(&out.stdout)),
         Some(1) => Some(Vec::new()),
         _ => None,
     }
@@ -246,10 +236,34 @@ fn fallback_pick_folder_linux(initial: &std::path::Path) -> Option<PathBuf> {
         .next()
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn powershell_scripts_force_utf8_stdout() {
+        let prefix = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8;";
+        assert!(WINDOWS_PICK_FILES_SCRIPT.starts_with(prefix));
+        assert!(WINDOWS_PICK_FOLDER_SCRIPT.starts_with(prefix));
+    }
+
+    #[test]
+    fn parse_dialog_paths_strips_utf8_bom_and_preserves_unicode() {
+        let out = "\u{feff}C:\\Users\\José\\a.pdf\r\nD:\\Фото\\img.png\r\n\r\n";
+        assert_eq!(
+            parse_dialog_paths(out.as_bytes()),
+            vec![
+                PathBuf::from(r"C:\Users\José\a.pdf"),
+                PathBuf::from(r"D:\Фото\img.png"),
+            ]
+        );
+        assert_eq!(
+            parse_dialog_paths("\u{feff}\r\n".as_bytes()),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn file_uri_to_path_decodes_spaces_and_rejects_non_file() {
         assert_eq!(
@@ -264,6 +278,7 @@ mod tests {
         assert_eq!(file_uri_to_path("file://relative"), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn closing_a_picker_counts_as_an_answer() {
         let pick = |script| command_pick("sh", &["-c", script]);

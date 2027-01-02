@@ -6,15 +6,33 @@ use iced::ContentFit;
 use iced::widget::column;
 use iced::widget::{checkbox, image, scrollable};
 
+pub(in crate::app) fn drop_zone_label(
+    file_drop_supported: bool,
+    drag_active: bool,
+    peer_name: Option<&str>,
+) -> String {
+    if !file_drop_supported {
+        return match peer_name {
+            Some(name) => format!("Send files to {name}"),
+            None => "Select a device to send files".to_string(),
+        };
+    }
+    if drag_active {
+        "Release to send files".to_string()
+    } else if let Some(name) = peer_name {
+        format!("Drop files for {name}")
+    } else {
+        "Drop files to send".to_string()
+    }
+}
+
 impl DroplineApp {
     pub(super) fn view_devices(&self, palette: Palette) -> Element<'_, Message> {
-        let drop_text = if self.drag_active {
-            "Release to send files".to_string()
-        } else if let Some(p) = self.selected_peer() {
-            format!("Drop files for {}", p.name)
-        } else {
-            "Drop files to send".to_string()
-        };
+        let drop_text = drop_zone_label(
+            self.file_drop_supported,
+            self.drag_active,
+            self.selected_peer().map(|p| p.name.as_str()),
+        );
 
         let dropzone = container(
             row![

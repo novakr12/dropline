@@ -18,7 +18,9 @@ use dropline_core::notify::{
     open_file, open_folder_of, open_url_safely, send_notification, validate_open_url,
 };
 use dropline_core::updates::{self, UpdateCheck};
-use dropline_core::{ActivityItem, DiscoveredPeer, TransferProgress, detect_local_ipv4};
+use dropline_core::{
+    ActivityItem, DiscoveredPeer, TransferDirection, TransferProgress, detect_local_ipv4,
+};
 use iced::event::{self, Event, Status};
 use iced::futures::{SinkExt, Stream};
 use iced::keyboard::{self, Key, Modifiers};
@@ -52,6 +54,7 @@ impl Tab {
 #[derive(Debug, Clone)]
 pub enum Message {
     Node(NodeEvent),
+    NodeEventsLost,
     Tray(TrayEvent),
     WindowOpened(window::Id),
     CloseRequested(window::Id),
@@ -90,6 +93,10 @@ pub enum Message {
     OpenFolder(PathBuf),
     DismissToast,
     ActionDone(Result<String, String>),
+    SendFinished {
+        generation: u64,
+        result: Result<String, String>,
+    },
     QuickSent {
         typed: String,
         result: Result<String, String>,
@@ -101,9 +108,13 @@ pub enum Message {
     InitLoaded {
         peers: Vec<DiscoveredPeer>,
         uri: String,
+        lan_ip: Option<String>,
         ts: Option<TailscaleSelf>,
     },
-    PairingUriUpdated(String),
+    PairingUriUpdated {
+        uri: String,
+        lan_ip: Option<String>,
+    },
     SetDeviceName(String),
     SetPort(String),
     SetDownloadDir(String),
@@ -160,6 +171,9 @@ pub struct DroplineApp {
     pub(super) pending: Vec<PendingRequest>,
     pub(super) active_pair: Option<PairProgress>,
     pub(super) active_transfer: Option<TransferProgress>,
+    pub(super) active_sends: std::collections::HashSet<String>,
+    pub(super) in_flight_send_gen: Option<u64>,
+    pub(super) next_send_gen: u64,
     pub(super) transfer_started: Option<(String, Instant)>,
     pub(super) send_queue: std::collections::VecDeque<(String, Vec<PathBuf>)>,
     pub(super) activity: Vec<ActivityItem>,
@@ -171,6 +185,7 @@ pub struct DroplineApp {
     pub(super) manual_pair_input: String,
     pub(super) quick_text: String,
     pub(super) drag_active: bool,
+    pub(super) file_drop_supported: bool,
     drop_batch: DropBatch,
     pub(super) toast: Option<(String, bool)>,
     pub(super) cfg: Config,
@@ -207,6 +222,9 @@ impl DroplineApp {
             pending: Vec::new(),
             active_pair: None,
             active_transfer: None,
+            active_sends: std::collections::HashSet::new(),
+            in_flight_send_gen: None,
+            next_send_gen: 0,
             transfer_started: None,
             send_queue: std::collections::VecDeque::new(),
             activity: Vec::new(),
@@ -218,6 +236,7 @@ impl DroplineApp {
             manual_pair_input: String::new(),
             quick_text: String::new(),
             drag_active: false,
+            file_drop_supported: !is_wayland_session(),
             drop_batch: DropBatch::default(),
             toast: None,
             saved_cfg: initial_cfg.clone(),
@@ -236,11 +255,16 @@ impl DroplineApp {
         let init = Task::perform(
             async move {
                 let peers = node.list_peers().await;
-                let uri = node.pairing_uri().await;
+                let (uri, lan_ip) = node.pairing_uri_and_lan().await;
                 let ts = node.tailscale_self().await;
-                (peers, uri, ts)
+                (peers, uri, lan_ip, ts)
             },
-            |(peers, uri, ts)| Message::InitLoaded { peers, uri, ts },
+            |(peers, uri, lan_ip, ts)| Message::InitLoaded {
+                peers,
+                uri,
+                lan_ip,
+                ts,
+            },
         );
 
         if hidden {
@@ -251,14 +275,14 @@ impl DroplineApp {
     }
 
     fn show_window(&mut self) -> Task<Message> {
-        let cannot_raise =
-            cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let cannot_raise = is_wayland_session();
         if let Some(id) = self.window_id
             && !cannot_raise
         {
             return Task::batch([
                 window::minimize(id, false),
                 window::gain_focus(id),
+                self.refresh_uri_task(),
                 self.daily_update_check(),
             ]);
         }
@@ -267,6 +291,7 @@ impl DroplineApp {
         Task::batch([
             opened.map(Message::WindowOpened),
             close_old.unwrap_or_else(Task::none),
+            self.refresh_uri_task(),
             self.daily_update_check(),
         ])
     }
@@ -304,8 +329,8 @@ impl DroplineApp {
     fn refresh_uri_task(&self) -> Task<Message> {
         let node = self.node.clone();
         Task::perform(
-            async move { node.pairing_uri().await },
-            Message::PairingUriUpdated,
+            async move { node.pairing_uri_and_lan().await },
+            |(uri, lan_ip)| Message::PairingUriUpdated { uri, lan_ip },
         )
     }
 
@@ -332,8 +357,14 @@ impl DroplineApp {
 
     pub fn update(&mut self, msg: Message) -> Task<Message> {
         match msg {
-            Message::InitLoaded { peers, uri, ts } => self.on_init_loaded(peers, uri, ts),
-            Message::PairingUriUpdated(uri) => {
+            Message::InitLoaded {
+                peers,
+                uri,
+                lan_ip,
+                ts,
+            } => self.on_init_loaded(peers, uri, lan_ip, ts),
+            Message::PairingUriUpdated { uri, lan_ip } => {
+                self.lan_ip = lan_ip;
                 self.set_pairing_uri(uri);
                 Task::none()
             }
@@ -360,12 +391,12 @@ impl DroplineApp {
                 Task::none()
             }
             Message::Node(ev) => self.on_node_event(ev),
+            Message::NodeEventsLost => self.on_node_events_lost(),
             Message::SelectTab(tab) | Message::ShortcutTab(tab) => self.on_tab_selected(tab),
             Message::Frame(now) => self.on_frame(now),
             Message::WindowEvent(ev) => self.on_window_event(ev),
             Message::Refresh => {
                 self.node.refresh_discovery();
-                self.lan_ip = detect_local_ipv4();
                 self.set_toast("Scanning LAN & Tailscale…", false);
                 self.refresh_uri_task()
             }
@@ -470,6 +501,9 @@ impl DroplineApp {
                     Err(err) => self.set_toast(err, true),
                 }
                 Task::none()
+            }
+            Message::SendFinished { generation, result } => {
+                self.on_send_finished(generation, result)
             }
             Message::QuickSent { typed, result } => {
                 if result.is_err() && self.quick_text.is_empty() {
@@ -604,8 +638,7 @@ impl DroplineApp {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subs = vec![
-            Subscription::run_with(NodeSub(self.node.clone()), node_event_stream)
-                .map(Message::Node),
+            Subscription::run_with(NodeSub(self.node.clone()), node_event_stream),
             Subscription::run(tray_event_stream).map(Message::Tray),
             window::close_requests().map(Message::CloseRequested),
             window::close_events().map(Message::WindowClosed),
@@ -680,17 +713,16 @@ impl std::hash::Hash for NodeSub {
     }
 }
 
-fn node_event_stream(sub: &NodeSub) -> impl Stream<Item = NodeEvent> + use<> {
+fn node_event_stream(sub: &NodeSub) -> impl Stream<Item = Message> + use<> {
     let mut rx = sub.0.subscribe();
     iced::stream::channel(64, async move |mut output| {
         loop {
-            match rx.recv().await {
-                Ok(ev) => {
-                    let _ = output.send(ev).await;
-                }
-                Err(RecvError::Lagged(_)) => continue,
+            let msg = match rx.recv().await {
+                Ok(ev) => Message::Node(ev),
+                Err(RecvError::Lagged(_)) => Message::NodeEventsLost,
                 Err(RecvError::Closed) => break,
-            }
+            };
+            let _ = output.send(msg).await;
         }
     })
 }
@@ -734,6 +766,12 @@ fn choose_peer(peers: &[DiscoveredPeer], selected: Option<&str>, by_user: bool) 
         .or_else(|| peers.iter().find(|p| p.paired && p.online))
         .or_else(|| peers.iter().find(|p| p.paired))
         .map(|p| p.fingerprint.clone())
+}
+
+fn is_wayland_session() -> bool {
+    cfg!(target_os = "linux")
+        && (std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+            || std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty()))
 }
 
 fn photo_dir_text(cfg: &Config) -> String {
@@ -782,6 +820,7 @@ mod tests {
             paired,
             online,
             last_seen_ms: 0,
+            link: None,
         }
     }
 
@@ -1178,6 +1217,196 @@ mod tests {
             app.cached_palette,
             theme::resolve_theme(before.theme, &before.accent_hex).1
         );
+        clean_up(&node, dir);
+    }
+
+    #[tokio::test]
+    async fn opening_pair_tab_always_refreshes_uri_and_lan_ip() {
+        let (mut app, node, dir) = hidden_app("pair-refresh").await;
+        app.pairing_uri = "dropline://pair?v=1&name=Old&fp=aa&port=42420".into();
+        app.lan_ip = None;
+
+        let task = app.update(Message::SelectTab(Tab::Pair));
+        assert_eq!(task.units(), 1);
+
+        let _ = app.update(Message::PairingUriUpdated {
+            uri: "dropline://pair?v=1&name=New&fp=aa&port=42420&lan=192.168.1.9".into(),
+            lan_ip: Some("192.168.1.9".into()),
+        });
+        assert_eq!(app.lan_ip.as_deref(), Some("192.168.1.9"));
+        assert!(app.pairing_uri.contains("192.168.1.9"));
+        clean_up(&node, dir);
+    }
+
+    #[test]
+    fn wayland_drop_zone_label_prompts_to_use_send_buttons() {
+        assert_eq!(
+            view::tabs::drop_zone_label(false, false, Some("Laptop")),
+            "Send files to Laptop"
+        );
+        assert_eq!(
+            view::tabs::drop_zone_label(false, false, None),
+            "Select a device to send files"
+        );
+        assert_eq!(
+            view::tabs::drop_zone_label(true, false, Some("Laptop")),
+            "Drop files for Laptop"
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_validate_device_name_and_expand_tilde_paths() {
+        let (mut app, node, dir) = hidden_app("settings-val").await;
+        let before = app.cfg.clone();
+
+        // Blank device name is rejected.
+        let _ = app.update(Message::SetDeviceName("   ".into()));
+        let task = app.update(Message::SaveSettings);
+        assert_eq!(task.units(), 0);
+        assert_eq!(app.cfg, before);
+        assert_eq!(
+            app.toast,
+            Some(("Device name cannot be empty".to_string(), true))
+        );
+
+        // Relative download/photo paths are rejected.
+        let _ = app.update(Message::SetDeviceName("Workstation".into()));
+        let _ = app.update(Message::SetDownloadDir("relative/downloads".into()));
+        let task = app.update(Message::SaveSettings);
+        assert_eq!(task.units(), 0);
+        assert_eq!(app.cfg, before);
+        assert!(matches!(app.toast, Some((_, true))));
+
+        let _ = app.update(Message::SetDownloadDir("~/Downloads/Inbox".into()));
+        let _ = app.update(Message::SetPhotoDir("relative/photos".into()));
+        let task = app.update(Message::SaveSettings);
+        assert_eq!(task.units(), 0);
+        assert_eq!(app.cfg, before);
+
+        // Valid tilde paths expand to absolute paths under home.
+        let _ = app.update(Message::SetPhotoDir("~/Pictures/Dropline".into()));
+        let task = app.update(Message::SaveSettings);
+        assert_eq!(task.units(), 1);
+        assert_eq!(app.cfg.device_name, "Workstation");
+        assert!(app.cfg.download_dir.is_absolute());
+        assert!(app.cfg.download_dir.ends_with("Downloads/Inbox"));
+        assert!(
+            app.cfg
+                .photo_dir
+                .as_ref()
+                .is_some_and(|p| p.is_absolute() && p.ends_with("Pictures/Dropline"))
+        );
+        clean_up(&node, dir);
+    }
+
+    #[tokio::test]
+    async fn incoming_transfer_completion_does_not_release_queued_send() {
+        let (mut app, node, dir) = hidden_app("recv-queue").await;
+        app.selected_fp = Some("desktop".into());
+
+        // Start Send A and queue Send B.
+        assert_eq!(
+            app.send_files_task(vec![PathBuf::from("/tmp/a.bin")])
+                .units(),
+            1
+        );
+        let _ = app.on_transfer_updated(transfer_progress("send-a", false));
+        assert_eq!(
+            app.send_files_task(vec![PathBuf::from("/tmp/b.bin")])
+                .units(),
+            0
+        );
+        assert_eq!(app.send_queue.len(), 1);
+
+        // An incoming receive finishes while Send A is still running.
+        let mut incoming = transfer_progress("recv-1", true);
+        incoming.direction = TransferDirection::Receive;
+        let task = app.on_transfer_updated(incoming);
+        assert_eq!(task.units(), 0);
+        assert_eq!(app.send_queue.len(), 1);
+
+        // Finishing Send A releases Send B.
+        let task = app.on_transfer_updated(transfer_progress("send-a", true));
+        assert_eq!(task.units(), 1);
+        assert!(app.send_queue.is_empty());
+        clean_up(&node, dir);
+    }
+
+    #[tokio::test]
+    async fn the_shown_transfer_stays_until_it_is_over() {
+        let (mut app, node, dir) = hidden_app("interleaved").await;
+        let photo = |number: usize, finished| TransferProgress {
+            peer_name: "phone".to_string(),
+            direction: TransferDirection::Receive,
+            files_done: number - usize::from(!finished),
+            files_total: 3,
+            bytes_done: 512,
+            backup: true,
+            ..transfer_progress(&format!("photo-{number}"), finished)
+        };
+        let sending = |finished| TransferProgress {
+            bytes_done: 100,
+            ..transfer_progress("send", finished)
+        };
+        let shown = |app: &DroplineApp| app.active_transfer.as_ref().unwrap().transfer_id.clone();
+
+        for event in [photo(1, false), sending(false), photo(1, true)] {
+            let _ = app.on_transfer_updated(event);
+            assert_eq!(shown(&app), "photo-1");
+            assert_eq!(app.transfer_started.as_ref().unwrap().0, "photo-1");
+        }
+        assert!(app.active_sends.contains("send"));
+
+        // The next photo belongs to the same backup, although it is a transfer of its own.
+        for event in [photo(2, false), sending(false), photo(2, true)] {
+            let _ = app.on_transfer_updated(event);
+            assert_eq!(shown(&app), "photo-2");
+        }
+
+        let _ = app.on_transfer_updated(photo(3, true));
+        assert_eq!(shown(&app), "photo-3");
+        for event in [sending(false), photo(1, false), sending(true)] {
+            let _ = app.on_transfer_updated(event);
+            assert_eq!(shown(&app), "send");
+        }
+        assert!(app.active_sends.is_empty());
+        clean_up(&node, dir);
+    }
+
+    #[tokio::test]
+    async fn transfers_whose_final_event_was_lost_do_not_block_later_ones() {
+        use iced::futures::StreamExt;
+
+        let (mut app, node, dir) = hidden_app("lost-events").await;
+        let receiving = |id: &str| TransferProgress {
+            direction: TransferDirection::Receive,
+            ..transfer_progress(id, false)
+        };
+        let _ = app.on_transfer_updated(receiving("silent"));
+        let _ = app.on_transfer_updated(transfer_progress("silent-send", false));
+        app.selected_fp = Some("desktop".into());
+        let _ = app.send_files_task(vec![PathBuf::from("/tmp/queued.bin")]);
+        assert_eq!(app.send_queue.len(), 1);
+
+        // Each failed send emits an event, more than the channel holds while nobody reads it.
+        let mut events = Box::pin(node_event_stream(&NodeSub(node.clone())));
+        for _ in 0..200 {
+            let _ = node.send_files("nobody", vec![PathBuf::from("/x")]).await;
+        }
+        let first = events.next().await.unwrap();
+        assert!(matches!(first, Message::NodeEventsLost), "{first:?}");
+        let _ = app.update(first);
+        assert!(app.active_transfer.is_none());
+        assert!(app.send_queue.is_empty(), "{:?}", app.send_queue);
+        assert!(app.in_flight_send_gen.is_some());
+
+        let _ = app.on_transfer_updated(receiving("later"));
+        assert_eq!(app.active_transfer.as_ref().unwrap().transfer_id, "later");
+
+        // A result that is already on screen stays there.
+        let _ = app.on_transfer_updated(transfer_progress("later", true));
+        let _ = app.update(Message::NodeEventsLost);
+        assert_eq!(app.active_transfer.as_ref().unwrap().transfer_id, "later");
         clean_up(&node, dir);
     }
 }

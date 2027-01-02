@@ -10,7 +10,7 @@ use iced::{Alignment, Element, Length, Padding};
 use std::path::PathBuf;
 use std::time::Instant;
 
-mod tabs;
+pub(super) mod tabs;
 
 fn semibold() -> Font {
     Font {
