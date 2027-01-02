@@ -4,12 +4,20 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs::TryLockError;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const ABANDONED_AFTER: Duration = Duration::from_secs(60 * 60);
+/// Sync dirty file data periodically during large receives so the final `sync_all` stays brief
+/// on slow disks and never blocks socket reads past `IDLE_TIMEOUT`.
+const SYNC_INTERVAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Grace window before deleting an unlocked `.lock` file that has no `.part` files left,
+/// so a concurrent scan cannot remove a brand-new lock file in the instant before it is locked.
+const STALE_LOCK_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -254,24 +262,167 @@ where
     Ok(bytes_to_hex(&hasher.finalize()))
 }
 
-pub async fn remove_abandoned_parts(download_dir: &Path) {
-    let Ok(mut entries) = tokio::fs::read_dir(download_dir).await else {
-        return;
-    };
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if !name.starts_with(".dropline-") || !name.ends_with(".part") {
-            continue;
-        }
-        let Ok(info) = entry.metadata().await else {
-            continue;
-        };
-        let age = info.modified().ok().and_then(|time| time.elapsed().ok());
-        if info.is_file() && age.is_some_and(|age| age > ABANDONED_AFTER) {
-            let _ = tokio::fs::remove_file(entry.path()).await;
-        }
+/// Cross-process lock held while a transfer is staging files into a directory.
+///
+/// One lock file protects all `.dropline-{part_id}-*.part` files of a transfer regardless of
+/// how many files it contains or how long it runs, while allowing another process or a restart
+/// after a crash to recognise immediately that the transfer is no longer alive.
+pub struct TransferPartLock {
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+impl TransferPartLock {
+    pub async fn acquire(dir: &Path, part_id: &str) -> Option<Self> {
+        let path = dir.join(format!(".dropline-{part_id}.lock"));
+        tokio::task::spawn_blocking(move || {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            let file = options.open(&path).ok()?;
+            match file.try_lock() {
+                Ok(()) => Some(Self {
+                    file: Some(file),
+                    path,
+                }),
+                Err(_) => None,
+            }
+        })
+        .await
+        .ok()
+        .flatten()
     }
+}
+
+impl Drop for TransferPartLock {
+    fn drop(&mut self) {
+        // Close the handle before removing the file so deletion succeeds on Windows.
+        drop(self.file.take());
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn part_id_from_part_name(name: &str) -> Option<&str> {
+    let inner = name.strip_prefix(".dropline-")?.strip_suffix(".part")?;
+    let (part_id, _) = inner.rsplit_once('-')?;
+    (!part_id.is_empty()).then_some(part_id)
+}
+
+fn part_id_from_lock_name(name: &str) -> Option<&str> {
+    let part_id = name.strip_prefix(".dropline-")?.strip_suffix(".lock")?;
+    (!part_id.is_empty()).then_some(part_id)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartLockState {
+    /// A live process holds the lock for this transfer; keep its `.part` files at any age.
+    Active,
+    /// A lock file exists and is unlocked, meaning the owning process crashed or exited.
+    Abandoned,
+    /// No lock file exists (e.g., created by an older version); fall back to mtime age.
+    Missing,
+}
+
+fn check_part_lock(dir: &Path, part_id: &str) -> PartLockState {
+    let lock_path = dir.join(format!(".dropline-{part_id}.lock"));
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return PartLockState::Missing,
+        Err(_) => return PartLockState::Active,
+    };
+    match file.try_lock() {
+        Ok(()) => PartLockState::Abandoned,
+        Err(TryLockError::WouldBlock) | Err(_) => PartLockState::Active,
+    }
+}
+
+/// Remove every `.dropline-{part_id}-*.part` file in `download_dir` regardless of age.
+pub async fn remove_parts_for_transfer(download_dir: &Path, part_id: &str) {
+    let dir = download_dir.to_path_buf();
+    let prefix = format!(".dropline-{part_id}-");
+    let _ = tokio::task::spawn_blocking(move || {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&prefix) && name.ends_with(".part") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    })
+    .await;
+}
+
+pub async fn remove_abandoned_parts(download_dir: &Path) {
+    let dir = download_dir.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let mut lock_states: HashMap<String, PartLockState> = HashMap::new();
+        let mut cleaned_part_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut lock_entries: Vec<(PathBuf, String, Option<Duration>)> = Vec::new();
+
+        for entry in entries.flatten() {
+            let name_os = entry.file_name();
+            let name = name_os.to_string_lossy();
+            if let Some(part_id) = part_id_from_part_name(&name) {
+                let Ok(info) = entry.metadata() else {
+                    continue;
+                };
+                if !info.is_file() {
+                    continue;
+                }
+                let state = *lock_states
+                    .entry(part_id.to_string())
+                    .or_insert_with(|| check_part_lock(&dir, part_id));
+                let should_remove = match state {
+                    PartLockState::Active => false,
+                    PartLockState::Abandoned => true,
+                    PartLockState::Missing => info
+                        .modified()
+                        .ok()
+                        .and_then(|time| time.elapsed().ok())
+                        .is_some_and(|age| age > ABANDONED_AFTER),
+                };
+                if should_remove {
+                    let _ = std::fs::remove_file(entry.path());
+                    if state == PartLockState::Abandoned {
+                        cleaned_part_ids.insert(part_id.to_string());
+                    }
+                }
+            } else if let Some(part_id) = part_id_from_lock_name(&name) {
+                let age = entry
+                    .metadata()
+                    .ok()
+                    .filter(|info| info.is_file())
+                    .and_then(|info| info.modified().ok())
+                    .and_then(|time| time.elapsed().ok());
+                lock_entries.push((entry.path(), part_id.to_string(), age));
+            }
+        }
+
+        for (lock_path, part_id, age) in lock_entries {
+            let state = *lock_states
+                .entry(part_id.clone())
+                .or_insert_with(|| check_part_lock(&dir, &part_id));
+            if state == PartLockState::Abandoned
+                && (cleaned_part_ids.contains(&part_id)
+                    || age.is_some_and(|age| age > STALE_LOCK_GRACE))
+            {
+                let _ = std::fs::remove_file(lock_path);
+            }
+        }
+    })
+    .await;
 }
 
 pub async fn recv_file_stream<R, F>(
@@ -320,6 +471,31 @@ pub async fn recv_file_stream_staged<R, F>(
     part_id: &str,
     index: usize,
     meta: &FileMeta,
+    on_chunk: F,
+) -> Result<StagedFile, String>
+where
+    R: AsyncRead + Unpin,
+    F: FnMut(u64),
+{
+    recv_file_stream_staged_with_sync(
+        reader,
+        download_dir,
+        part_id,
+        index,
+        meta,
+        SYNC_INTERVAL_BYTES,
+        on_chunk,
+    )
+    .await
+}
+
+async fn recv_file_stream_staged_with_sync<R, F>(
+    reader: &mut R,
+    download_dir: &Path,
+    part_id: &str,
+    index: usize,
+    meta: &FileMeta,
+    sync_interval: u64,
     mut on_chunk: F,
 ) -> Result<StagedFile, String>
 where
@@ -349,6 +525,7 @@ where
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut remaining = meta.size;
+    let mut unsynced = 0u64;
 
     let stream_res: Result<(), String> = async {
         while remaining > 0 {
@@ -364,8 +541,16 @@ where
                 .await
                 .map_err(|e| format!("write temp file: {e}"))?;
             hasher.update(&buf[..n]);
-            remaining -= n as u64;
-            on_chunk(n as u64);
+            let written = n as u64;
+            remaining -= written;
+            unsynced += written;
+            on_chunk(written);
+            if sync_interval > 0 && remaining > 0 && unsynced >= sync_interval {
+                file.sync_data()
+                    .await
+                    .map_err(|e| format!("sync temp file: {e}"))?;
+                unsynced = 0;
+            }
         }
         file.flush()
             .await
@@ -510,5 +695,46 @@ mod tests {
         let json =
             r#"{"type":"clipboard_push","kind":"text","size":1,"sha256":"","copied_at_ms":1}"#;
         assert!(serde_json::from_str::<Envelope>(json).is_ok());
+    }
+
+    #[tokio::test]
+    async fn recv_file_stream_staged_handles_periodic_sync_data() {
+        let dir = std::env::temp_dir().join(format!(
+            "dropline-periodic-sync-{}-{}",
+            std::process::id(),
+            crate::unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let payload: Vec<u8> = (0..4500usize).map(|i| (i % 251) as u8).collect();
+        let expected_sha = crate::sha256_hex(&payload);
+        let meta = FileMeta {
+            rel_path: "video.bin".to_string(),
+            size: payload.len() as u64,
+            sha256: expected_sha.clone(),
+        };
+
+        let (mut tx, mut rx) = tokio::io::duplex(512);
+        let writer = tokio::spawn({
+            let payload = payload.clone();
+            async move {
+                for chunk in payload.chunks(300) {
+                    tx.write_all(chunk).await.unwrap();
+                }
+            }
+        });
+
+        let mut received = 0u64;
+        let staged =
+            recv_file_stream_staged_with_sync(&mut rx, &dir, "sync-test", 0, &meta, 1024, |n| {
+                received += n
+            })
+            .await
+            .unwrap();
+        writer.await.unwrap();
+
+        assert_eq!(received, payload.len() as u64);
+        assert_eq!(staged.sha256, expected_sha);
+        assert_eq!(std::fs::read(&staged.part_path).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

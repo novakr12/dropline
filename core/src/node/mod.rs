@@ -241,11 +241,11 @@ impl SharedState {
         change: impl FnOnce(&mut PeerStore),
     ) -> Result<(), String> {
         let mut store = self.peers.write().await;
-        if let Some(disk) = load_peers_from(&self.config_dir) {
-            *store = disk;
-        }
-        change(&mut store);
-        save_peers_to(&self.config_dir, &store)
+        let mut next = load_peers_from(&self.config_dir).unwrap_or_else(|| store.clone());
+        change(&mut next);
+        save_peers_to(&self.config_dir, &next)?;
+        *store = next;
+        Ok(())
     }
 
     pub(crate) async fn our_hello(&self) -> Envelope {
@@ -280,6 +280,7 @@ impl SharedState {
                     paired: true,
                     online: false,
                     last_seen_ms: tp.paired_at_ms,
+                    link: None,
                 },
             );
         }
@@ -290,6 +291,7 @@ impl SharedState {
                 existing.last_seen_ms = existing.last_seen_ms.max(d.last_seen_ms);
                 existing.name = d.name.clone();
                 existing.os = d.os;
+                existing.link = d.link;
                 for ep in &d.endpoints {
                     if !existing
                         .endpoints
@@ -299,6 +301,7 @@ impl SharedState {
                         existing.endpoints.push(ep.clone());
                     }
                 }
+                existing.endpoints.sort_by_key(|e| e.kind.priority());
             } else {
                 by_fp.insert(key.clone(), d.clone());
             }
@@ -335,13 +338,24 @@ impl SharedState {
                 entry.os = os;
                 entry.online = true;
                 entry.last_seen_ms = now;
-                if !entry
-                    .endpoints
-                    .iter()
-                    .any(|e| e.host == endpoint.host && e.port == endpoint.port)
+                if entry
+                    .link
+                    .is_none_or(|link| endpoint.kind.priority() < link.priority())
                 {
-                    entry.endpoints.push(endpoint);
+                    entry.link = Some(endpoint.kind);
                 }
+                // Keep the newest two addresses per link: a device that moves around leaves dead
+                // ones behind, and each of them delays every send.
+                let kind = endpoint.kind;
+                entry
+                    .endpoints
+                    .retain(|e| e.host != endpoint.host || e.port != endpoint.port);
+                entry.endpoints.insert(0, endpoint);
+                let mut same_kind = 0;
+                entry.endpoints.retain(|e| {
+                    same_kind += usize::from(e.kind == kind);
+                    e.kind != kind || same_kind <= 2
+                });
             } else {
                 live.insert(
                     key,
@@ -350,6 +364,7 @@ impl SharedState {
                         name,
                         os,
                         fingerprint,
+                        link: Some(endpoint.kind),
                         endpoints: vec![endpoint],
                         paired,
                         online: true,
@@ -359,6 +374,19 @@ impl SharedState {
             }
         }
         self.emit(NodeEvent::PeersUpdated(self.merged_peers().await));
+    }
+
+    pub(crate) async fn set_peer_link(&self, fingerprint: &str, link: LinkKind) {
+        let key = fingerprint.to_ascii_lowercase();
+        let changed = self
+            .discovered
+            .write()
+            .await
+            .get_mut(&key)
+            .is_some_and(|entry| entry.link.replace(link) != Some(link));
+        if changed {
+            self.emit(NodeEvent::PeersUpdated(self.merged_peers().await));
+        }
     }
 
     pub(crate) async fn mark_peer_offline_if_stale(&self, fingerprint: &str, max_age_ms: u64) {
@@ -451,9 +479,22 @@ impl DroplineNode {
             local_addr.port()
         };
 
-        let download_dir = config.download_dir.clone();
+        let mut cleanup_dirs = Vec::with_capacity(2 + config.recent_save_dirs.len());
+        cleanup_dirs.push(config.download_dir.clone());
+        if let Some(photo_dir) = &config.photo_dir
+            && !cleanup_dirs.contains(photo_dir)
+        {
+            cleanup_dirs.push(photo_dir.clone());
+        }
+        for dir in &config.recent_save_dirs {
+            if !cleanup_dirs.contains(dir) {
+                cleanup_dirs.push(dir.clone());
+            }
+        }
         tokio::spawn(async move {
-            crate::protocol::remove_abandoned_parts(&download_dir).await;
+            for dir in cleanup_dirs {
+                crate::protocol::remove_abandoned_parts(&dir).await;
+            }
         });
 
         let (events, _) = broadcast::channel(128);
@@ -553,17 +594,33 @@ impl DroplineNode {
     }
 
     pub async fn pairing_uri(&self) -> String {
+        self.pairing_uri_and_lan().await.0
+    }
+
+    /// Return the current pairing URI together with the freshly detected LAN IPv4 address
+    /// without blocking the async runtime or UI thread.
+    pub async fn pairing_uri_and_lan(&self) -> (String, Option<String>) {
         let cfg = self.inner.config.read().await.clone();
         let ts = self.inner.tailscale_self.read().await.clone();
-        PairingInfo {
+        let local_ip = self.inner.local_addr.ip();
+        let lan_ip = if local_ip.is_loopback() {
+            Some(local_ip.to_string())
+        } else {
+            tokio::task::spawn_blocking(detect_local_ipv4)
+                .await
+                .ok()
+                .flatten()
+        };
+        let uri = PairingInfo {
             name: cfg.device_name,
             fingerprint: self.inner.identity.fingerprint.clone(),
             port: self.inner.advertised_port,
-            lan_ip: self.inner.advertised_lan_ip(),
+            lan_ip: lan_ip.clone(),
             tailscale_ip: ts.as_ref().and_then(|t| t.ip.clone()),
             magic_dns: ts.and_then(|t| t.magic_dns),
         }
-        .to_uri()
+        .to_uri();
+        (uri, lan_ip)
     }
 
     pub async fn list_peers(&self) -> Vec<DiscoveredPeer> {
@@ -601,6 +658,10 @@ impl DroplineNode {
     pub fn refresh_discovery(&self) {
         let cur = *self.inner.refresh_tx.borrow();
         let _ = self.inner.refresh_tx.send(cur.wrapping_add(1));
+    }
+
+    pub fn has_discovery(&self) -> bool {
+        self.inner.refresh_tx.receiver_count() > 0
     }
 
     pub async fn unpair(&self, fingerprint: &str) -> Result<(), String> {
@@ -696,14 +757,73 @@ impl DroplineNode {
     pub async fn stop(&self) {
         self.shutdown();
         let _ = tokio::time::timeout(STOP_TIMEOUT, self.inner.shutdown_tx.closed()).await;
+        let _ = tokio::task::spawn_blocking(crate::clipboard::release_clipboard).await;
     }
+}
+
+const INSTANCE_LOCK_FILE: &str = "instance.lock";
+const INSTANCE_PORT_FILE: &str = "instance.port";
+
+/// Exclusive per-config-dir lock that prevents a second GUI or daemon from starting even
+/// after the configured port has been changed on disk.
+pub struct InstanceLock {
+    _file: std::fs::File,
+    port_path: PathBuf,
+    recorded: bool,
+}
+
+impl InstanceLock {
+    /// Acquire the instance lock. Returns `Ok(None)` when another instance already holds it.
+    pub fn try_acquire(config_dir: &Path) -> Result<Option<Self>, String> {
+        std::fs::create_dir_all(config_dir).map_err(|e| format!("create config dir: {e}"))?;
+        let lock_path = config_dir.join(INSTANCE_LOCK_FILE);
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let file = options
+            .open(&lock_path)
+            .map_err(|e| format!("open instance lock: {e}"))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self {
+                _file: file,
+                port_path: config_dir.join(INSTANCE_PORT_FILE),
+                recorded: false,
+            })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => Err(format!("lock instance file: {e}")),
+        }
+    }
+
+    /// Record the port this running instance actually bound, in a separate file so Windows
+    /// mandatory locking on `instance.lock` does not prevent a second launch from reading it.
+    pub fn record_port(&mut self, port: u16) -> Result<(), String> {
+        crate::atomic_write(&self.port_path, port.to_string().as_bytes())
+            .map_err(|e| format!("write instance port: {e}"))?;
+        self.recorded = true;
+        Ok(())
+    }
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        if self.recorded {
+            let _ = std::fs::remove_file(&self.port_path);
+        }
+    }
+}
+
+pub fn read_running_port(config_dir: &Path) -> Option<u16> {
+    let raw = std::fs::read_to_string(config_dir.join(INSTANCE_PORT_FILE)).ok()?;
+    raw.trim().parse::<u16>().ok().filter(|&p| p > 0)
 }
 
 pub async fn show_running_window(config_dir: &Path) -> Result<(), String> {
     let identity = load_or_create_identity(config_dir)?;
+    let port = read_running_port(config_dir).unwrap_or_else(|| load_config_from(config_dir).port);
     let endpoint = PeerEndpoint {
         host: "127.0.0.1".to_string(),
-        port: load_config_from(config_dir).port,
+        port,
         kind: LinkKind::Direct,
     };
     let (mut tls, _, _) = connect_to_endpoints(

@@ -1,5 +1,6 @@
 use crate::protocol::ClipboardKind;
 use crate::{MAX_CLIPBOARD_BYTES, sha256_hex};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Cap automatically broadcast clipboard PNGs at 4 MiB (manual sends still allow 16 MiB).
@@ -67,16 +68,21 @@ pub struct ClipboardGuard {
     last_remote_write: Option<Instant>,
     last_local_change: Option<Instant>,
     pub(crate) received_image: bool,
+    /// Devices that did not get the latest content, true once they answered again.
+    unsent: HashMap<String, bool>,
 }
 
 impl ClipboardGuard {
     pub fn record_remote_write(&mut self, hash: String) {
+        if !self.is_latest(&hash) {
+            self.unsent.clear();
+        }
         self.last_hash = Some(hash);
         self.last_remote_write = Some(Instant::now());
     }
 
     pub fn should_broadcast(&mut self, hash: &str) -> bool {
-        if self.last_hash.as_deref() == Some(hash) {
+        if self.is_latest(hash) {
             return false;
         }
         if let Some(t) = self.last_remote_write
@@ -84,9 +90,43 @@ impl ClipboardGuard {
         {
             return false;
         }
+        self.unsent.clear();
         self.last_hash = Some(hash.to_string());
         self.last_local_change = Some(Instant::now());
         true
+    }
+
+    pub fn is_latest(&self, hash: &str) -> bool {
+        self.last_hash.as_deref() == Some(hash)
+    }
+
+    /// Lets the same content be sent when it is copied again after a send that failed.
+    pub fn forget_failed(&mut self, hash: &str) {
+        if self.is_latest(hash) {
+            self.last_hash = None;
+        }
+    }
+
+    /// Remember that `fingerprint` still lacks this content, unless something newer was copied.
+    pub(crate) fn record_unsent(&mut self, hash: &str, fingerprint: String) {
+        if self.is_latest(hash) {
+            self.unsent.insert(fingerprint, false);
+        }
+    }
+
+    pub(crate) fn peer_answered(&mut self, fingerprint: &str) {
+        if let Some(answered) = self.unsent.get_mut(fingerprint) {
+            *answered = true;
+        }
+    }
+
+    /// Take the devices that can be given `hash` now, each once per failed send.
+    pub(crate) fn take_resends(&mut self, hash: &str) -> Vec<String> {
+        if !self.is_latest(hash) {
+            return Vec::new();
+        }
+        let ready = self.unsent.extract_if(|_, answered| *answered);
+        ready.map(|(fingerprint, _)| fingerprint).collect()
     }
 
     /// Returns true if a remote clipboard payload that began arriving at `arrived` should
@@ -157,6 +197,43 @@ pub async fn write_clipboard_async(payload: ClipboardPayload) -> Result<(), Stri
 struct WlPasteMissing;
 
 #[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaylandClipboardTarget<'a> {
+    Text(&'a str),
+    ImagePng,
+}
+
+/// Pick offered Wayland MIME types in preference order: plain text before PNG,
+/// matching `read_arboard_clipboard` so spreadsheet copies sync text instead of an image.
+#[cfg(target_os = "linux")]
+fn wayland_clipboard_targets(types: &str) -> [Option<WaylandClipboardTarget<'_>>; 2] {
+    let mut plain_utf8 = None;
+    let mut plain = None;
+    let mut plain_other = None;
+    let mut has_png = false;
+
+    for line in types.lines().map(str::trim) {
+        if line == "image/png" {
+            has_png = true;
+        } else if line.eq_ignore_ascii_case("text/plain;charset=utf-8") {
+            plain_utf8 = Some(line);
+        } else if line == "text/plain" {
+            plain = Some(line);
+        } else if plain_other.is_none() && line.starts_with("text/plain") {
+            plain_other = Some(line);
+        }
+    }
+
+    [
+        plain_utf8
+            .or(plain)
+            .or(plain_other)
+            .map(WaylandClipboardTarget::Text),
+        has_png.then_some(WaylandClipboardTarget::ImagePng),
+    ]
+}
+
+#[cfg(target_os = "linux")]
 async fn read_wayland_clipboard_async() -> Result<Option<ClipboardPayload>, WlPasteMissing> {
     let types_out = tokio::process::Command::new("wl-paste")
         .arg("--list-types")
@@ -173,34 +250,42 @@ async fn read_wayland_clipboard_async() -> Result<Option<ClipboardPayload>, WlPa
     if is_sensitive_clipboard_types(&types) {
         return Ok(None);
     }
-    if types.lines().any(|t| t.trim() == "image/png") {
-        let img = tokio::process::Command::new("wl-paste")
-            .args(["--type", "image/png"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|_| WlPasteMissing)?;
-        if img.status.success() && !img.stdout.is_empty() && img.stdout.len() <= MAX_CLIPBOARD_BYTES
-        {
-            return Ok(Some(ClipboardPayload::ImagePng(img.stdout)));
-        }
-    }
-    if types.lines().any(|t| t.trim().starts_with("text/plain")) {
-        let txt = tokio::process::Command::new("wl-paste")
-            .arg("--no-newline")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|_| WlPasteMissing)?;
-        if txt.status.success() && !txt.stdout.is_empty() && txt.stdout.len() <= MAX_CLIPBOARD_BYTES
-        {
-            return Ok(Some(ClipboardPayload::Text(
-                String::from_utf8_lossy(&txt.stdout).into_owned(),
-            )));
+    for target in wayland_clipboard_targets(&types).into_iter().flatten() {
+        match target {
+            WaylandClipboardTarget::Text(mime) => {
+                let txt = tokio::process::Command::new("wl-paste")
+                    .args(["--no-newline", "--type", mime])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .output()
+                    .await
+                    .map_err(|_| WlPasteMissing)?;
+                if txt.status.success()
+                    && !txt.stdout.is_empty()
+                    && txt.stdout.len() <= MAX_CLIPBOARD_BYTES
+                {
+                    return Ok(Some(ClipboardPayload::Text(
+                        String::from_utf8_lossy(&txt.stdout).into_owned(),
+                    )));
+                }
+            }
+            WaylandClipboardTarget::ImagePng => {
+                let img = tokio::process::Command::new("wl-paste")
+                    .args(["--type", "image/png"])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .output()
+                    .await
+                    .map_err(|_| WlPasteMissing)?;
+                if img.status.success()
+                    && !img.stdout.is_empty()
+                    && img.stdout.len() <= MAX_CLIPBOARD_BYTES
+                {
+                    return Ok(Some(ClipboardPayload::ImagePng(img.stdout)));
+                }
+            }
         }
     }
     Ok(None)
@@ -221,29 +306,38 @@ fn read_wayland_clipboard() -> Result<Option<ClipboardPayload>, WlPasteMissing> 
     if is_sensitive_clipboard_types(&types) {
         return Ok(None);
     }
-    if types.lines().any(|t| t.trim() == "image/png") {
-        let img = std::process::Command::new("wl-paste")
-            .args(["--type", "image/png"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .map_err(|_| WlPasteMissing)?;
-        if img.status.success() && !img.stdout.is_empty() && img.stdout.len() <= MAX_CLIPBOARD_BYTES
-        {
-            return Ok(Some(ClipboardPayload::ImagePng(img.stdout)));
-        }
-    }
-    if types.lines().any(|t| t.trim().starts_with("text/plain")) {
-        let txt = std::process::Command::new("wl-paste")
-            .arg("--no-newline")
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .map_err(|_| WlPasteMissing)?;
-        if txt.status.success() && !txt.stdout.is_empty() && txt.stdout.len() <= MAX_CLIPBOARD_BYTES
-        {
-            let text = String::from_utf8_lossy(&txt.stdout).into_owned();
-            return Ok(Some(ClipboardPayload::Text(text)));
+    for target in wayland_clipboard_targets(&types).into_iter().flatten() {
+        match target {
+            WaylandClipboardTarget::Text(mime) => {
+                let txt = std::process::Command::new("wl-paste")
+                    .args(["--no-newline", "--type", mime])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .map_err(|_| WlPasteMissing)?;
+                if txt.status.success()
+                    && !txt.stdout.is_empty()
+                    && txt.stdout.len() <= MAX_CLIPBOARD_BYTES
+                {
+                    return Ok(Some(ClipboardPayload::Text(
+                        String::from_utf8_lossy(&txt.stdout).into_owned(),
+                    )));
+                }
+            }
+            WaylandClipboardTarget::ImagePng => {
+                let img = std::process::Command::new("wl-paste")
+                    .args(["--type", "image/png"])
+                    .stdin(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .output()
+                    .map_err(|_| WlPasteMissing)?;
+                if img.status.success()
+                    && !img.stdout.is_empty()
+                    && img.stdout.len() <= MAX_CLIPBOARD_BYTES
+                {
+                    return Ok(Some(ClipboardPayload::ImagePng(img.stdout)));
+                }
+            }
         }
     }
     Ok(None)
@@ -253,12 +347,11 @@ fn read_wayland_clipboard() -> Result<Option<ClipboardPayload>, WlPasteMissing> 
 fn write_wayland_clipboard(payload: &ClipboardPayload) -> Result<(), String> {
     use std::io::Write;
     let mut cmd = std::process::Command::new("wl-copy");
-    match payload {
-        ClipboardPayload::Text(_) => {}
-        ClipboardPayload::ImagePng(_) => {
-            cmd.args(["--type", "image/png"]);
-        }
-    }
+    // Without a type wl-copy guesses one, and text such as a PEM key is then not offered as text.
+    cmd.args(match payload {
+        ClipboardPayload::Text(_) => ["--type", "text/plain"],
+        ClipboardPayload::ImagePng(_) => ["--type", "image/png"],
+    });
     let mut child = cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
@@ -388,11 +481,28 @@ fn read_arboard_clipboard() -> Option<ClipboardPayload> {
     None
 }
 
-fn write_arboard_clipboard(payload: &ClipboardPayload) -> Result<(), String> {
-    let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard init: {e}"))?;
+/// On X11 the program that copied has to stay around to serve pastes.
+#[cfg(target_os = "linux")]
+static CLIPBOARD_OWNER: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+
+/// Let go of what we copied, which offers it to a clipboard manager if there is one.
+pub(crate) fn release_clipboard() {
+    #[cfg(target_os = "linux")]
+    drop(
+        CLIPBOARD_OWNER
+            .lock()
+            .ok()
+            .and_then(|mut owner| owner.take()),
+    );
+}
+
+fn set_arboard_payload(
+    cb: &mut arboard::Clipboard,
+    payload: &ClipboardPayload,
+) -> Result<(), String> {
     match payload {
         ClipboardPayload::Text(text) => cb
-            .set_text(text.clone())
+            .set_text(text.as_str())
             .map_err(|e| format!("clipboard set text: {e}")),
         ClipboardPayload::ImagePng(bytes) => {
             let decoded = image::load_from_memory(bytes).map_err(|e| format!("decode png: {e}"))?;
@@ -406,6 +516,30 @@ fn write_arboard_clipboard(payload: &ClipboardPayload) -> Result<(), String> {
             .map_err(|e| format!("clipboard set image: {e}"))
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn write_arboard_clipboard(payload: &ClipboardPayload) -> Result<(), String> {
+    let mut owner = CLIPBOARD_OWNER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(cb) = owner.as_mut()
+        && set_arboard_payload(cb, payload).is_ok()
+    {
+        return Ok(());
+    }
+    // Create (or recreate after a dropped X11 connection) a single process-wide owner.
+    *owner = None;
+    let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard init: {e}"))?;
+    set_arboard_payload(&mut cb, payload)?;
+    *owner = Some(cb);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn write_arboard_clipboard(payload: &ClipboardPayload) -> Result<(), String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| format!("clipboard init: {e}"))?;
+    set_arboard_payload(&mut cb, payload)
 }
 
 #[cfg(test)]
@@ -449,6 +583,31 @@ mod tests {
             ClipboardPayload::Text(long).preview(),
             format!("{}…", "a".repeat(64))
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_targets_prefer_plain_text_over_png() {
+        let calc_types = "image/png\ntext/html\ntext/plain\ntext/plain;charset=utf-8\n";
+        assert_eq!(
+            wayland_clipboard_targets(calc_types),
+            [
+                Some(WaylandClipboardTarget::Text("text/plain;charset=utf-8")),
+                Some(WaylandClipboardTarget::ImagePng),
+            ]
+        );
+        assert_eq!(
+            wayland_clipboard_targets("image/png\ntext/plain\n"),
+            [
+                Some(WaylandClipboardTarget::Text("text/plain")),
+                Some(WaylandClipboardTarget::ImagePng),
+            ]
+        );
+        assert_eq!(
+            wayland_clipboard_targets("image/png\n"),
+            [None, Some(WaylandClipboardTarget::ImagePng)]
+        );
+        assert_eq!(wayland_clipboard_targets("text/html\n"), [None, None]);
     }
 
     #[test]

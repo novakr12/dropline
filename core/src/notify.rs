@@ -26,15 +26,28 @@ pub fn validate_open_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn escape_notify_send_body(body: &str) -> std::borrow::Cow<'_, str> {
+    // notify-send runs the body through g_strcompress, which interprets backslash escapes.
+    if body.contains('\\') {
+        std::borrow::Cow::Owned(body.replace('\\', "\\\\"))
+    } else {
+        std::borrow::Cow::Borrowed(body)
+    }
+}
+
 pub fn send_notification(title: &str, body: &str) {
     #[cfg(target_os = "linux")]
     {
-        let _ = std::process::Command::new("notify-send")
-            .args(["-a", "Dropline", "--", title, body])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        let escaped = escape_notify_send_body(body);
+        let args = [
+            OsStr::new("-a"),
+            OsStr::new("Dropline"),
+            OsStr::new("--"),
+            OsStr::new(title),
+            OsStr::new(escaped.as_ref()),
+        ];
+        let _ = spawn_detached("notify-send", &args);
     }
     #[cfg(not(target_os = "linux"))]
     tell_tray(TrayNote::Message { title, body });
@@ -76,8 +89,9 @@ pub async fn send_file_notification(title: &str, body: &str, paths: &[PathBuf]) 
     if paths.len() == 1 {
         command.arg("--action=open=Open");
     }
+    let escaped = escape_notify_send_body(body);
     command
-        .args(["--action=folder=Open Folder", "--", title, body])
+        .args(["--action=folder=Open Folder", "--", title, escaped.as_ref()])
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     let Ok(shown) = tokio::time::timeout(NOTIFICATION_LIFETIME, command.output()).await else {
@@ -184,20 +198,44 @@ fn launch(target: &OsStr) -> Result<(), String> {
 }
 
 #[cfg(not(target_os = "windows"))]
+fn spawn_detached(program: &str, args: &[&OsStr]) -> Result<(), String> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let _enter = handle.enter();
+        let mut child = tokio::process::Command::new(program)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("{program}: {e}"))?;
+        handle.spawn(async move {
+            let _ = child.wait().await;
+        });
+        return Ok(());
+    }
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("{program}: {e}"))?;
+    let _ = std::thread::Builder::new()
+        .name("dropline-reap".to_string())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
 fn launch(target: &OsStr) -> Result<(), String> {
     let program = if cfg!(target_os = "macos") {
         "open"
     } else {
         "xdg-open"
     };
-    std::process::Command::new(program)
-        .arg(target)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(drop)
-        .map_err(|e| format!("{program}: {e}"))
+    spawn_detached(program, &[target])
 }
 
 #[cfg(test)]
@@ -212,5 +250,27 @@ mod tests {
         assert_eq!(extension(".bat").as_deref(), Some("bat"));
         assert_eq!(extension("report"), None);
         assert_eq!(extension("report.foo bar"), None);
+    }
+
+    #[test]
+    fn notify_send_body_doubles_backslashes_without_allocating_for_plain_text() {
+        let plain = escape_notify_send_body("hello world");
+        assert!(matches!(plain, std::borrow::Cow::Borrowed("hello world")));
+        assert_eq!(
+            escape_notify_send_body(r"C:\new\test\303").as_ref(),
+            r"C:\\new\\test\\303"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spawn_detached_runs_and_reaps_children() {
+        spawn_detached("true", &[]).unwrap();
+        std::thread::spawn(|| {
+            spawn_detached("true", &[]).unwrap();
+        })
+        .join()
+        .unwrap();
+        assert!(spawn_detached("dropline-no-such-binary-xyz", &[]).is_err());
     }
 }

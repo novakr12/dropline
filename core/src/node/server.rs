@@ -8,14 +8,14 @@ use crate::notify::{
     open_url_safely, send_file_notification, send_notification, validate_open_url,
 };
 use crate::protocol::{
-    Batch, ClipboardKind, Envelope, FileMeta, StagedFile, commit_staged_file, keep_one_copy,
-    read_envelope, read_envelope_up_to, recv_file_stream, recv_file_stream_staged,
-    remove_abandoned_parts, write_envelope,
+    Batch, ClipboardKind, Envelope, FileMeta, StagedFile, TransferPartLock, commit_staged_file,
+    keep_one_copy, read_envelope, read_envelope_up_to, recv_file_stream, recv_file_stream_staged,
+    remove_abandoned_parts, remove_parts_for_transfer, write_envelope,
 };
 use crate::tls::peer_cert_fingerprint;
 use crate::{
     ActivityKind, LinkKind, MAX_CLIPBOARD_BYTES, OsKind, PeerEndpoint, TransferDirection,
-    TransferProgress, format_bytes, sha256_hex, unix_now_ms,
+    TransferProgress, format_bytes, is_tailscale_ip, sanitize_rel_path, sha256_hex, unix_now_ms,
 };
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,42 @@ const DIGEST_TIMEOUT: Duration = Duration::from_secs(30);
 async fn discard_staged(files: &[StagedFile]) {
     for file in files {
         let _ = tokio::fs::remove_file(&file.part_path).await;
+    }
+}
+
+/// Remove files already moved into their final destination when a later file in the same
+/// transfer fails to commit or the transfer is cancelled. Never for a backup, where a saved path
+/// can be a copy the user already had.
+async fn rollback_saved(paths: &[PathBuf]) {
+    for path in paths {
+        let _ = tokio::fs::remove_file(path).await;
+    }
+}
+
+/// Build a `FileComplete` confirmation envelope that fits within `MAX_TRUSTED_ENVELOPE_BYTES`,
+/// omitting `saved_paths` if listing every path would overflow the envelope limit.
+pub(super) fn build_file_complete_envelope(transfer_id: String, saved: &[PathBuf]) -> Envelope {
+    let saved_paths: Vec<String> = saved
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let complete = Envelope::FileComplete {
+        transfer_id: transfer_id.clone(),
+        ok: true,
+        saved_paths,
+        reason: None,
+    };
+    let fits = serde_json::to_vec(&complete)
+        .is_ok_and(|bytes| bytes.len() <= crate::MAX_TRUSTED_ENVELOPE_BYTES);
+    if fits {
+        complete
+    } else {
+        Envelope::FileComplete {
+            transfer_id,
+            ok: true,
+            saved_paths: Vec::new(),
+            reason: None,
+        }
     }
 }
 
@@ -210,6 +246,28 @@ impl Connection {
         self.trusted.clone()
     }
 
+    /// Wait for the user to approve or decline `req` while watching the TLS stream so that if
+    /// the peer cancels or disconnects, the prompt is dismissed immediately instead of blocking
+    /// new requests from that device.
+    async fn await_approval(
+        &mut self,
+        req: PendingRequest,
+        disconnect_err: &str,
+    ) -> Result<ApprovalOutcome, String> {
+        let id = req.id;
+        let asked = self.state.request_user_approval(req);
+        tokio::pin!(asked);
+        tokio::select! {
+            biased;
+            answer = &mut asked => Ok(answer),
+            _ = self.tls.read_u8() => {
+                self.state.pending.lock().await.remove(&id);
+                asked.await;
+                Err(disconnect_err.to_string())
+            }
+        }
+    }
+
     async fn on_show_window(&mut self) -> Result<(), String> {
         let allowed = self.peer_fp == self.state.identity.fingerprint
             && self.state.has_window.load(Ordering::Relaxed);
@@ -237,7 +295,9 @@ impl Connection {
         let reply = self.state.our_hello().await;
         write_envelope(&mut self.tls, &reply).await?;
         let host = self.remote_addr.ip().to_string();
-        let kind = if tailscale_ip.as_deref() == Some(host.as_str()) {
+        let kind = if tailscale_ip.as_deref() == Some(host.as_str())
+            || is_tailscale_ip(self.remote_addr.ip())
+        {
             LinkKind::Tailscale
         } else {
             LinkKind::Lan
@@ -323,33 +383,32 @@ impl Connection {
         }
         let code = sas_code(&self.peer_fp, our_fp, &peer_nonce, &nonce);
         let id = self.state.next_uid();
-        let asked = self.state.request_user_approval(PendingRequest {
-            id,
-            peer_name: name.clone(),
-            peer_os: os,
-            peer_fp: self.peer_fp.clone(),
-            sas_code: code.clone(),
-            kind: PendingKind::Pair,
-        });
-        tokio::pin!(asked);
-        let approval = tokio::select! {
-            biased;
-            answer = &mut asked => answer,
-            _ = self.tls.read_u8() => {
-                self.state.pending.lock().await.remove(&id);
-                asked.await;
-                return Err("the other device stopped pairing".to_string());
-            }
-        };
-        let accepted = approval.is_approved();
+        let approval = self
+            .await_approval(
+                PendingRequest {
+                    id,
+                    peer_name: name.clone(),
+                    peer_os: os,
+                    peer_fp: self.peer_fp.clone(),
+                    sas_code: code.clone(),
+                    kind: PendingKind::Pair,
+                },
+                "the other device stopped pairing",
+            )
+            .await?;
+        let mut accepted = approval.is_approved();
+        let mut save_error: Option<String> = None;
         let cfg = self.state.config.read().await.clone();
         if accepted {
+            let tailscale_ip = tailscale_ip.or_else(|| {
+                is_tailscale_ip(self.remote_addr.ip()).then(|| self.remote_addr.ip().to_string())
+            });
             let mut peer = TrustedPeer {
                 device_id: self.peer_fp[..16].to_string(),
                 name: name.clone(),
                 os,
                 fingerprint: self.peer_fp.clone(),
-                lan_ip: lan_ip.or_else(|| Some(self.remote_addr.ip().to_string())),
+                lan_ip,
                 direct_ip: None,
                 tailscale_ip,
                 magic_dns,
@@ -358,30 +417,40 @@ impl Connection {
             };
             peer.remember_address(self.remote_addr.ip());
             let mut stale = Vec::new();
-            let _ = self
+            match self
                 .state
                 .update_peers(|store| stale = store.upsert_paired(peer))
-                .await;
-            if !stale.is_empty() {
-                let mut live = self.state.discovered.write().await;
-                for fp in &stale {
-                    live.remove(&fp.to_ascii_lowercase());
+                .await
+            {
+                Ok(()) => {
+                    if !stale.is_empty() {
+                        let mut live = self.state.discovered.write().await;
+                        for fp in &stale {
+                            live.remove(&fp.to_ascii_lowercase());
+                        }
+                    }
+                    self.state.emit_activity(
+                        &name,
+                        ActivityKind::Paired,
+                        "Paired".to_string(),
+                        format!("SAS {code}"),
+                        Vec::new(),
+                    );
+                    if cfg.notifications {
+                        send_notification("Dropline", &format!("Paired with {name}"));
+                    }
+                    self.state
+                        .emit(NodeEvent::PeersUpdated(self.state.merged_peers().await));
+                }
+                Err(err) => {
+                    accepted = false;
+                    save_error = Some(format!("could not save pairing: {err}"));
                 }
             }
-            self.state.emit_activity(
-                &name,
-                ActivityKind::Paired,
-                "Paired".to_string(),
-                format!("SAS {code}"),
-                Vec::new(),
-            );
-            if cfg.notifications {
-                send_notification("Dropline", &format!("Paired with {name}"));
-            }
-            self.state
-                .emit(NodeEvent::PeersUpdated(self.state.merged_peers().await));
         }
-        let reason = refusal_reason(&approval, "pairing declined");
+        let reason = save_error
+            .as_deref()
+            .or_else(|| refusal_reason(&approval, "pairing declined"));
         let reply = pair_response(&self.state, accepted, reason).await;
         write_envelope(&mut self.tls, &reply).await?;
         Ok(())
@@ -415,6 +484,19 @@ impl Connection {
             Some(peer) => peer.name.clone(),
             None => self.remote_addr.ip().to_string(),
         };
+        if let Some(bad) = files
+            .iter()
+            .find(|file| sanitize_rel_path(&file.rel_path).is_none())
+        {
+            let answer = Envelope::FileAccept {
+                transfer_id,
+                accepted: false,
+                reason: Some(format!("rejected unsafe path: {}", bad.rel_path)),
+                streamed_hashes: false,
+            };
+            write_envelope(&mut self.tls, &answer).await?;
+            return Ok(());
+        }
         let mut custom_dir: Option<PathBuf> = None;
         let refusal = if backup {
             self.backup_refusal(&cfg)
@@ -422,20 +504,22 @@ impl Connection {
             None
         } else {
             let approval = self
-                .state
-                .request_user_approval(PendingRequest {
-                    id: self.state.next_uid(),
-                    peer_name: peer_name.clone(),
-                    peer_os: self.trusted.as_ref().map(|p| p.os).unwrap_or_default(),
-                    peer_fp: self.peer_fp.clone(),
-                    sas_code: String::new(),
-                    kind: PendingKind::FileOffer {
-                        transfer_id: transfer_id.clone(),
-                        files: files.clone(),
-                        total_bytes,
+                .await_approval(
+                    PendingRequest {
+                        id: self.state.next_uid(),
+                        peer_name: peer_name.clone(),
+                        peer_os: self.trusted.as_ref().map(|p| p.os).unwrap_or_default(),
+                        peer_fp: self.peer_fp.clone(),
+                        sas_code: String::new(),
+                        kind: PendingKind::FileOffer {
+                            transfer_id: transfer_id.clone(),
+                            files: files.clone(),
+                            total_bytes,
+                        },
                     },
-                })
-                .await;
+                    "the sender cancelled the transfer",
+                )
+                .await?;
             if let ApprovalOutcome::Approved(dir) = &approval {
                 custom_dir = dir.clone();
             }
@@ -481,24 +565,49 @@ impl Connection {
             backup,
         };
         let mut cancel_rx = self.state.register_transfer(&transfer_id).await;
-        let received = {
-            let fut = async {
-                if streamed_hashes {
-                    self.receive_files_streamed(&files, dest_dir, backup, &transfer_id, &progress)
-                        .await
+        let mut stop_rx = self.state.shutdown_tx.subscribe();
+        let part_id = format!("{}-{}", std::process::id(), self.state.next_uid());
+        let received = match tokio::fs::create_dir_all(dest_dir)
+            .await
+            .map_err(|e| format!("create download dir: {e}"))
+        {
+            Err(err) => {
+                self.emit_receive_failure(&files, &progress, &err);
+                Err(err)
+            }
+            Ok(()) => {
+                let part_lock = TransferPartLock::acquire(dest_dir, &part_id).await;
+                let res = if streamed_hashes {
+                    self.receive_files_streamed(
+                        &files,
+                        dest_dir,
+                        backup,
+                        &transfer_id,
+                        &part_id,
+                        &progress,
+                        &mut cancel_rx,
+                        &mut stop_rx,
+                    )
+                    .await
                 } else {
-                    self.receive_files(&files, dest_dir, backup, &progress)
-                        .await
-                }
-            };
-            tokio::select! {
-                biased;
-                () = super::wait_cancelled(&mut cancel_rx) => {
-                    remove_abandoned_parts(dest_dir).await;
-                    self.emit_receive_failure(&files, &progress, "Transfer cancelled");
-                    Err("Transfer cancelled".to_string())
-                }
-                r = fut => r,
+                    let fut = self.receive_files(&files, dest_dir, backup, &part_id, &progress);
+                    let res = tokio::select! {
+                        biased;
+                        () = super::wait_cancelled(&mut cancel_rx) => None,
+                        () = super::wait_cancelled(&mut stop_rx) => None,
+                        r = fut => Some(r),
+                    };
+                    match res {
+                        Some(r) => r,
+                        None => {
+                            remove_parts_for_transfer(dest_dir, &part_id).await;
+                            self.emit_receive_failure(&files, &progress, "Transfer cancelled");
+                            Err("Transfer cancelled".to_string())
+                        }
+                    }
+                };
+                drop(part_lock);
+                res
             }
         };
         self.state.unregister_transfer(&transfer_id).await;
@@ -519,15 +628,7 @@ impl Connection {
             }
         };
 
-        let complete = Envelope::FileComplete {
-            transfer_id,
-            ok: true,
-            saved_paths: saved
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect(),
-            reason: None,
-        };
+        let complete = build_file_complete_envelope(transfer_id, &saved);
         let _ = write_envelope(&mut self.tls, &complete).await;
 
         self.state
@@ -566,17 +667,17 @@ impl Connection {
         files: &[FileMeta],
         dest_dir: &Path,
         backup: bool,
+        part_id: &str,
         progress: &TransferProgress,
     ) -> Result<Vec<PathBuf>, String> {
         remove_abandoned_parts(dest_dir).await;
-        let part_id = format!("{}-{}", std::process::id(), self.state.next_uid());
         let mut saved = Vec::with_capacity(files.len());
         let mut bytes_done = 0u64;
         let mut last_emit = std::time::Instant::now();
         for (idx, meta) in files.iter().enumerate() {
             let state = &self.state;
             let mut received = bytes_done;
-            let result = recv_file_stream(&mut self.tls, dest_dir, &part_id, idx, meta, |chunk| {
+            let result = recv_file_stream(&mut self.tls, dest_dir, part_id, idx, meta, |chunk| {
                 received += chunk;
                 if last_emit.elapsed() >= Duration::from_millis(80)
                     || received == progress.bytes_total
@@ -617,33 +718,64 @@ impl Connection {
     }
 
     /// Receive a transfer whose sender only reveals the digests once every byte arrived. Each
-    /// file is staged in a `.part` file, so a missing or tampered digest list leaves nothing
-    /// behind.
+    /// file is staged in a `.part` file, so a missing, cancelled, or tampered transfer leaves
+    /// nothing behind.
+    #[allow(clippy::too_many_arguments)]
     async fn receive_files_streamed(
         &mut self,
         files: &[FileMeta],
         dest_dir: &Path,
         backup: bool,
         transfer_id: &str,
+        part_id: &str,
         progress: &TransferProgress,
+        cancel_rx: &mut watch::Receiver<bool>,
+        stop_rx: &mut watch::Receiver<bool>,
     ) -> Result<Vec<PathBuf>, String> {
-        let staged = match self.stage_files(files, dest_dir, progress).await {
-            Ok(staged) => staged,
-            Err(err) => {
+        let staged_res = {
+            let fut = async {
+                let staged = self.stage_files(files, dest_dir, part_id, progress).await?;
+                if let Err(err) = self.verify_streamed_digests(transfer_id, &staged).await {
+                    discard_staged(&staged).await;
+                    return Err(err);
+                }
+                Ok(staged)
+            };
+            tokio::select! {
+                biased;
+                () = super::wait_cancelled(cancel_rx) => None,
+                () = super::wait_cancelled(stop_rx) => None,
+                r = fut => Some(r),
+            }
+        };
+        let staged = match staged_res {
+            Some(Ok(staged)) => staged,
+            Some(Err(err)) => {
                 self.emit_receive_failure(files, progress, &err);
                 return Err(err);
             }
+            None => {
+                remove_parts_for_transfer(dest_dir, part_id).await;
+                self.emit_receive_failure(files, progress, "Transfer cancelled");
+                return Err("Transfer cancelled".to_string());
+            }
         };
-        if let Err(err) = self.verify_streamed_digests(transfer_id, &staged).await {
-            discard_staged(&staged).await;
-            self.emit_receive_failure(files, progress, &err);
-            return Err(err);
-        }
         let mut saved = Vec::with_capacity(staged.len());
         for (idx, file) in staged.iter().enumerate() {
+            if *cancel_rx.borrow() || *stop_rx.borrow() {
+                if !backup {
+                    rollback_saved(&saved).await;
+                }
+                discard_staged(&staged[idx..]).await;
+                self.emit_receive_failure(files, progress, "Transfer cancelled");
+                return Err("Transfer cancelled".to_string());
+            }
             match commit_one(file, dest_dir, backup).await {
                 Ok(path) => saved.push(path),
                 Err(err) => {
+                    if !backup {
+                        rollback_saved(&saved).await;
+                    }
                     discard_staged(&staged[idx..]).await;
                     self.emit_receive_failure(files, progress, &err);
                     return Err(err);
@@ -659,10 +791,10 @@ impl Connection {
         &mut self,
         files: &[FileMeta],
         dest_dir: &Path,
+        part_id: &str,
         progress: &TransferProgress,
     ) -> Result<Vec<StagedFile>, String> {
         remove_abandoned_parts(dest_dir).await;
-        let part_id = format!("{}-{}", std::process::id(), self.state.next_uid());
         let mut staged = Vec::with_capacity(files.len());
         let mut bytes_done = 0u64;
         let mut last_emit = std::time::Instant::now();
@@ -670,7 +802,7 @@ impl Connection {
             let state = &self.state;
             let mut received = bytes_done;
             let result =
-                recv_file_stream_staged(&mut self.tls, dest_dir, &part_id, idx, meta, |chunk| {
+                recv_file_stream_staged(&mut self.tls, dest_dir, part_id, idx, meta, |chunk| {
                     received += chunk;
                     if last_emit.elapsed() >= Duration::from_millis(80)
                         || received == progress.bytes_total
@@ -774,6 +906,16 @@ impl Connection {
             .await
             .map_err(|_| "clipboard read timed out".to_string())?
             .map_err(|e| format!("read clipboard bytes: {e}"))?;
+        // Refusing before the payload is read resets the connection, and the reason is lost.
+        if !self.state.config.read().await.sync_clipboard {
+            let _ = self
+                .send_ack(
+                    false,
+                    Some("clipboard sync is turned off on this device".to_string()),
+                )
+                .await;
+            return Ok(());
+        }
         let got_sha = sha256_hex(&buf);
         if !got_sha.eq_ignore_ascii_case(&sha256) {
             let _ = self

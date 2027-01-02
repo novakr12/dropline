@@ -13,7 +13,8 @@ use crate::protocol::{
 };
 use crate::{
     ActivityKind, DEFAULT_PORT, LinkKind, MAX_CLIPBOARD_BYTES, OsKind, PeerEndpoint,
-    TransferDirection, TransferProgress, format_bytes, unix_now_ms,
+    TransferDirection, TransferProgress, format_bytes, is_tailscale_ip, sanitize_rel_path,
+    unix_now_ms,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -21,18 +22,46 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
-const CONFIRM_TIMEOUT: Duration = Duration::from_secs(65);
+/// Allow up to 10 minutes for the receiver to finish syncing and committing large transfers on
+/// slow storage, matching Android's backup confirmation timeout.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(600);
 const FAILURE_REASON_TIMEOUT: Duration = Duration::from_secs(2);
 /// Reading the receiver's answer to a file offer may have to wait for a person to answer the
 /// prompt, which gets 120 seconds, plus a little slack for the answer to make it back.
 const FILE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(125);
+/// If scanning a large or slow folder takes longer than this, drop the initial probe connection
+/// well before the receiver's 15-second initial-envelope timeout and reconnect after scanning.
+const SCAN_CONNECTION_GRACE: Duration = Duration::from_secs(5);
+
+pub(super) fn estimated_file_digests_bytes(transfer_id: &str, file_count: usize) -> usize {
+    // {"type":"file_digests","transfer_id":"...","hashes":["<64 hex>",...]}
+    64usize
+        .saturating_add(transfer_id.len())
+        .saturating_add(file_count.saturating_mul(67))
+}
+
+pub(super) fn check_offer_envelope_limits(offer: &Envelope) -> Result<usize, String> {
+    let offer_bytes = serde_json::to_vec(offer).map_or(0, |v| v.len());
+    let digests_bytes = match offer {
+        Envelope::FileOffer {
+            transfer_id,
+            files,
+            streamed_hashes: true,
+            ..
+        } => estimated_file_digests_bytes(transfer_id, files.len()),
+        _ => 0,
+    };
+    if offer_bytes > crate::MAX_TRUSTED_ENVELOPE_BYTES
+        || digests_bytes > crate::MAX_TRUSTED_ENVELOPE_BYTES
+    {
+        return Err("too many files for one transfer; send fewer at a time".to_string());
+    }
+    Ok(offer_bytes)
+}
 
 /// Offer a batch of files and read the receiver's answer.
 async fn offer_files(tls: &mut TlsStream<TcpStream>, offer: &Envelope) -> Result<Envelope, String> {
-    let offer_bytes = serde_json::to_vec(offer).map_or(0, |v| v.len());
-    if offer_bytes > crate::MAX_TRUSTED_ENVELOPE_BYTES {
-        return Err("too many files for one transfer; send fewer at a time".to_string());
-    }
+    let offer_bytes = check_offer_envelope_limits(offer)?;
     async {
         write_envelope(tls, offer).await?;
         tokio::time::timeout(FILE_ACCEPT_TIMEOUT, read_envelope(tls))
@@ -47,6 +76,18 @@ async fn offer_files(tls: &mut TlsStream<TcpStream>, offer: &Envelope) -> Result
             e
         }
     })
+}
+
+fn validate_send_entries(entries: &[(PathBuf, FileMeta)]) -> Result<(), String> {
+    if entries.is_empty() {
+        return Err("selected folder is empty".to_string());
+    }
+    for (_, meta) in entries {
+        if sanitize_rel_path(&meta.rel_path).is_none() {
+            return Err(format!("rejected unsafe path: {}", meta.rel_path));
+        }
+    }
+    Ok(())
 }
 
 /// Fill in the digests of an offered batch, for peers that expect them up front.
@@ -232,19 +273,22 @@ impl DroplineNode {
             name: name.clone(),
             os,
             fingerprint: peer_fp.clone(),
-            lan_ip: lan_ip.or_else(|| {
-                endpoints
-                    .iter()
-                    .find(|e| e.kind == LinkKind::Lan || e.kind == LinkKind::Direct)
-                    .map(|e| e.host.clone())
-            }),
+            lan_ip,
             direct_ip: None,
-            tailscale_ip: tailscale_ip.or_else(|| {
-                endpoints
-                    .iter()
-                    .find(|e| e.kind == LinkKind::Tailscale)
-                    .map(|e| e.host.clone())
-            }),
+            tailscale_ip: tailscale_ip
+                .or_else(|| {
+                    endpoints
+                        .iter()
+                        .find(|e| e.kind == LinkKind::Tailscale)
+                        .map(|e| e.host.clone())
+                })
+                .or_else(|| {
+                    peer_ip
+                        .as_ref()
+                        .ok()
+                        .filter(|ip| is_tailscale_ip(**ip))
+                        .map(ToString::to_string)
+                }),
             magic_dns,
             port,
             paired_at_ms: unix_now_ms(),
@@ -349,14 +393,14 @@ impl DroplineNode {
         self.inner
             .emit(NodeEvent::TransferUpdated(progress.clone()));
 
-        // One connection for the whole transfer: an unreachable peer fails before any file is
-        // opened, and no file is ever read twice.
-        let (_, mut tls, link) = self.connect_verified(peer_fp).await?;
-
-        let (entries, total_bytes) = collect_send_entries(&paths).await?;
-        if entries.is_empty() {
-            return Err("selected folder is empty".to_string());
-        }
+        // Check reachability before touching disk so an unreachable peer fails fast, while
+        // dropping the idle socket if scanning takes more than a few seconds so a slow folder
+        // walk never hits the receiver's 15-second initial-envelope timeout.
+        let (_, tls, link) = self.connect_verified(peer_fp).await?;
+        let (mut tls, link, entries, total_bytes) = self
+            .scan_entries_with_connection(peer_fp, tls, link, &paths, SCAN_CONNECTION_GRACE)
+            .await?;
+        validate_send_entries(&entries)?;
 
         let offer = Envelope::FileOffer {
             transfer_id: transfer_id.clone(),
@@ -441,7 +485,69 @@ impl DroplineNode {
             format!("{} via {}", format_bytes(total_bytes), link.label()),
             paths,
         );
+        let saved_paths = if saved_paths.is_empty() && !entries.is_empty() {
+            entries.iter().map(|(_, m)| m.rel_path.clone()).collect()
+        } else {
+            saved_paths
+        };
         Ok(saved_paths)
+    }
+
+    /// Scan `paths` while reusing `tls` when scanning finishes quickly, or drop `tls` and
+    /// reconnect once scanning completes if it exceeds `grace`.
+    async fn scan_entries_with_connection(
+        &self,
+        peer_fp: &str,
+        tls: TlsStream<TcpStream>,
+        link: LinkKind,
+        paths: &[PathBuf],
+        grace: Duration,
+    ) -> Result<
+        (
+            TlsStream<TcpStream>,
+            LinkKind,
+            Vec<(PathBuf, FileMeta)>,
+            u64,
+        ),
+        String,
+    > {
+        self.scan_future_with_connection(peer_fp, tls, link, collect_send_entries(paths), grace)
+            .await
+    }
+
+    pub(super) async fn scan_future_with_connection<F>(
+        &self,
+        peer_fp: &str,
+        tls: TlsStream<TcpStream>,
+        link: LinkKind,
+        scan: F,
+        grace: Duration,
+    ) -> Result<
+        (
+            TlsStream<TcpStream>,
+            LinkKind,
+            Vec<(PathBuf, FileMeta)>,
+            u64,
+        ),
+        String,
+    >
+    where
+        F: std::future::Future<Output = Result<(Vec<(PathBuf, FileMeta)>, u64), String>>,
+    {
+        tokio::pin!(scan);
+        tokio::select! {
+            res = &mut scan => {
+                let (entries, total_bytes) = res?;
+                Ok((tls, link, entries, total_bytes))
+            }
+            () = tokio::time::sleep(grace) => {
+                drop(tls);
+                let (entries, total_bytes) = scan.await?;
+                validate_send_entries(&entries)?;
+                let (_, fresh_tls, fresh_link) = self.connect_verified(peer_fp).await?;
+                Ok((fresh_tls, fresh_link, entries, total_bytes))
+            }
+        }
     }
 
     /// Stream every file over `tls` while hashing it, and with `digests` send the resulting
@@ -528,11 +634,25 @@ impl DroplineNode {
         peer_fp: &str,
         payload: &ClipboardPayload,
     ) -> Result<LinkKind, String> {
+        self.push_clipboard(peer_fp, payload, true).await
+    }
+
+    /// Like [`Self::send_clipboard`], but sends nothing when only Tailscale reaches the device
+    /// and `tailscale_ok` is false.
+    pub(super) async fn push_clipboard(
+        &self,
+        peer_fp: &str,
+        payload: &ClipboardPayload,
+        tailscale_ok: bool,
+    ) -> Result<LinkKind, String> {
         let bytes = payload.raw_bytes();
         if bytes.len() > MAX_CLIPBOARD_BYTES {
             return Err("clipboard payload exceeds 16 MB".to_string());
         }
         let (peer_name, mut tls, link) = self.connect_paired(peer_fp).await?;
+        if link == LinkKind::Tailscale && !tailscale_ok {
+            return Ok(link);
+        }
         let env = Envelope::ClipboardPush {
             kind: payload.kind(),
             size: bytes.len() as u64,
@@ -627,25 +747,33 @@ async fn collect_send_entries(
                 while let Some((dir, prefix)) = stack.pop() {
                     let read = std::fs::read_dir(&dir)
                         .map_err(|e| format!("read {}: {e}", dir.display()))?;
-                    let mut children: Vec<_> = read.filter_map(Result::ok).collect();
+                    let mut children = read
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| format!("read {}: {e}", dir.display()))?;
                     children.sort_by_key(|e| e.file_name());
                     for entry in children {
-                        let ft = match entry.file_type() {
-                            Ok(ft) => ft,
-                            Err(_) => continue,
-                        };
-                        if ft.is_symlink() {
+                        let ft = entry
+                            .file_type()
+                            .map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
+                        if ft.is_symlink() || (!ft.is_dir() && !ft.is_file()) {
                             continue;
                         }
-                        let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
-                            continue;
-                        };
+                        let name = entry
+                            .file_name()
+                            .to_str()
+                            .ok_or_else(|| {
+                                format!("invalid file name: {}", entry.path().display())
+                            })?
+                            .to_string();
                         let rel = format!("{prefix}/{name}");
                         let child_path = entry.path();
                         if ft.is_dir() {
                             stack.push((child_path, rel));
-                        } else if ft.is_file() {
-                            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                        } else {
+                            let size = entry
+                                .metadata()
+                                .map_err(|e| format!("stat {}: {e}", child_path.display()))?
+                                .len();
                             total_bytes += size;
                             entries.push((
                                 child_path,
@@ -759,5 +887,51 @@ mod tests {
         assert_eq!(named(&entries), [("Mixed/one.txt".to_string(), 5)]);
         assert_eq!(total_bytes, 5);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_utf8_filename_inside_folder_returns_error() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp_dir("non-utf8");
+        let folder = dir.join("Archive");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("ok.txt"), b"ok").unwrap();
+        let bad_name = OsStr::from_bytes(b"legacy-\xff.txt");
+        std::fs::write(folder.join(bad_name), b"bytes").unwrap();
+
+        let err = collect_send_entries(std::slice::from_ref(&folder))
+            .await
+            .unwrap_err();
+        assert!(err.contains("invalid file name"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offer_limit_rejects_batches_whose_digests_exceed_max_envelope() {
+        let files: Vec<FileMeta> = (0..65_000)
+            .map(|i| FileMeta {
+                rel_path: format!("d/{i}.a"),
+                size: 1,
+                sha256: String::new(),
+            })
+            .collect();
+        let offer = crate::protocol::Envelope::FileOffer {
+            transfer_id: "tx-huge".to_string(),
+            files,
+            total_bytes: 65_000,
+            backup: false,
+            batch: None,
+            streamed_hashes: true,
+        };
+        let offer_bytes = serde_json::to_vec(&offer).unwrap().len();
+        assert!(offer_bytes <= crate::MAX_TRUSTED_ENVELOPE_BYTES);
+        assert!(super::check_offer_envelope_limits(&offer).is_err());
+    }
+
+    #[test]
+    fn confirm_timeout_matches_android_ten_minute_limit() {
+        assert_eq!(super::CONFIRM_TIMEOUT, std::time::Duration::from_secs(600));
     }
 }

@@ -17,7 +17,7 @@ pub mod updates;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::io::{self, Write};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -133,20 +133,26 @@ pub struct DiscoveredPeer {
     pub paired: bool,
     pub online: bool,
     pub last_seen_ms: u64,
+    /// Best link the device was last reached over; the known addresses may no longer work.
+    #[serde(default)]
+    pub link: Option<LinkKind>,
 }
 
 impl DiscoveredPeer {
     pub fn primary_link(&self) -> Option<LinkKind> {
-        self.endpoints
-            .iter()
-            .min_by_key(|e| e.kind.priority())
-            .map(|e| e.kind)
+        self.link.or_else(|| {
+            self.endpoints
+                .iter()
+                .map(|e| e.kind)
+                .min_by_key(|kind| kind.priority())
+        })
     }
 
     pub fn primary_host(&self) -> Option<String> {
+        let link = self.primary_link();
         self.endpoints
             .iter()
-            .min_by_key(|e| e.kind.priority())
+            .min_by_key(|e| (Some(e.kind) != link, e.kind.priority()))
             .map(|e| format!("{}:{}", e.host, e.port))
     }
 }
@@ -287,6 +293,19 @@ fn is_rfc1918_ipv4(ip: Ipv4Addr) -> bool {
     a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168)
 }
 
+/// True for the addresses Tailscale hands out (100.64.0.0/10 and fd7a:115c:a1e0::/48).
+pub(crate) fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.octets()[0] == 100 && v4.octets()[1] & 0xc0 == 64,
+        IpAddr::V6(v6) => v6.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
+    }
+}
+
+/// Hyper-V names its adapters "vEthernet (<switch name>)".
+fn is_hyper_v_iface(lower_name: &str) -> bool {
+    lower_name.starts_with("vethernet")
+}
+
 fn is_ignored_lan_iface(name: &str) -> bool {
     let lower = name.trim().to_ascii_lowercase();
     const PREFIXES: &[&str] = &[
@@ -309,7 +328,6 @@ fn is_ignored_lan_iface(name: &str) -> bool {
         "ham",
         "vboxnet",
         "vmnet",
-        "lo",
         "dummy",
         "rmnet",
         "ccmni",
@@ -322,7 +340,6 @@ fn is_ignored_lan_iface(name: &str) -> bool {
         "mullvad",
         "proton",
         "docker",
-        "vethernet",
         "virtual",
         "hyper-v",
         "wsl",
@@ -331,7 +348,15 @@ fn is_ignored_lan_iface(name: &str) -> bool {
         "zerotier",
         "loopback",
     ];
-    PREFIXES.iter().any(|p| lower.starts_with(p)) || SUBSTRINGS.iter().any(|s| lower.contains(s))
+    if is_hyper_v_iface(&lower) {
+        // An external switch takes over the network card's address; these are never external.
+        return ["default switch", "wsl", "docker", "(nat)"]
+            .iter()
+            .any(|s| lower.contains(s));
+    }
+    lower == "lo"
+        || PREFIXES.iter().any(|p| lower.starts_with(p))
+        || SUBSTRINGS.iter().any(|s| lower.contains(s))
 }
 
 fn is_physical_lan_iface(name: &str) -> bool {
@@ -352,7 +377,13 @@ pub fn select_best_lan_ipv4<'a>(
         if !is_rfc1918_ipv4(ip) || is_ignored_lan_iface(name) {
             continue;
         }
-        let iface_score = if is_physical_lan_iface(name) { 100 } else { 20 };
+        let iface_score = if is_physical_lan_iface(name) {
+            100
+        } else if is_hyper_v_iface(&name.trim().to_ascii_lowercase()) {
+            0
+        } else {
+            40
+        };
         let [a, b, _, _] = ip.octets();
         let subnet_score = if a == 192 && b == 168 {
             30
@@ -401,6 +432,82 @@ fn is_reserved_windows_name(segment: &str) -> bool {
     matches!(rest, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
 }
 
+/// Longest single path component: 255 UTF-16 units on Windows, 255 bytes elsewhere.
+const MAX_NAME_LEN: usize = 255;
+
+fn char_len(c: char) -> usize {
+    if cfg!(windows) {
+        c.len_utf16()
+    } else {
+        c.len_utf8()
+    }
+}
+
+/// Length of a file name in the units [`MAX_NAME_LEN`] is counted in.
+fn name_len(s: &str) -> usize {
+    s.chars().map(char_len).sum()
+}
+
+/// Cut `s` to a [`name_len`] of at most `max_len` without splitting a character.
+fn truncate_name(s: &str, max_len: usize) -> &str {
+    let mut len = 0;
+    let cut = s.char_indices().find(|(_, c)| {
+        len += char_len(*c);
+        len > max_len
+    });
+    &s[..cut.map_or(s.len(), |(at, _)| at)]
+}
+
+/// Build a file name from `stem`, `suffix` (such as `" (2)"`), and optional `ext` that fits in
+/// `max_len` while keeping the extension and suffix intact when possible.
+fn fit_filename(stem: &str, suffix: &str, ext: Option<&str>, max_len: usize) -> String {
+    let ext = ext.filter(|e| !e.is_empty());
+    let ext_part = match ext {
+        Some(e) => {
+            // Reserve room for at least a one-letter stem, the suffix, and the leading dot.
+            let max_ext = max_len.saturating_sub(suffix.len() + 2);
+            let trimmed_ext = truncate_name(e, max_ext).trim_end_matches([' ', '.']);
+            if trimmed_ext.is_empty() {
+                None
+            } else {
+                Some(trimmed_ext)
+            }
+        }
+        None => None,
+    };
+    let reserved = suffix.len() + ext_part.map_or(0, |e| name_len(e) + 1);
+    let stem_budget = max_len.saturating_sub(reserved);
+    let mut trimmed_stem = truncate_name(stem, stem_budget).trim_end_matches([' ', '.']);
+    if trimmed_stem.is_empty() {
+        trimmed_stem = truncate_name("file", stem_budget);
+    }
+    let mut out = String::new();
+    out.push_str(trimmed_stem);
+    out.push_str(suffix);
+    if let Some(e) = ext_part {
+        out.push('.');
+        out.push_str(e);
+    }
+    out
+}
+
+/// Shorten a single path segment to fit within `max_len`.
+fn fit_segment(segment: &str, is_last: bool, max_len: usize) -> String {
+    if name_len(segment) <= max_len {
+        return segment.to_string();
+    }
+    if is_last
+        && let Some((stem, ext)) = segment.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+    {
+        return fit_filename(stem, "", Some(ext), max_len);
+    }
+    truncate_name(segment, max_len)
+        .trim_end_matches([' ', '.'])
+        .to_string()
+}
+
 /// Sanitize a relative file path received from a peer to prevent path traversal.
 pub fn sanitize_rel_path(raw: &str) -> Option<PathBuf> {
     if raw.is_empty() || raw.contains('\0') {
@@ -411,10 +518,9 @@ pub fn sanitize_rel_path(raw: &str) -> Option<PathBuf> {
         return None;
     }
     let mut clean = PathBuf::new();
-    for part in normalized.split('/') {
-        if part.is_empty() {
-            continue;
-        }
+    let mut segments = normalized.split('/').filter(|s| !s.is_empty()).peekable();
+    while let Some(part) = segments.next() {
+        let is_last = segments.peek().is_none();
         // Windows drops trailing dots and spaces from a name, so `..`, `...` and `"   "` would all
         // collapse into something else after the transfer. Trim them on both ends of the wire and
         // refuse a segment that leaves nothing behind.
@@ -422,12 +528,26 @@ pub fn sanitize_rel_path(raw: &str) -> Option<PathBuf> {
         if part.is_empty() || part == "." || part == ".." {
             return None;
         }
-        let part = part.replace(
+        let mut part = part.replace(
             |c: char| c == ':' || (cfg!(windows) && "<>\"|?*".contains(c)),
             "_",
         );
         if is_reserved_windows_name(&part) {
             return None;
+        }
+        if name_len(&part) > MAX_NAME_LEN {
+            part = fit_segment(&part, is_last, MAX_NAME_LEN);
+            let trimmed = part.trim_end_matches([' ', '.']);
+            if trimmed.is_empty()
+                || trimmed == "."
+                || trimmed == ".."
+                || is_reserved_windows_name(trimmed)
+            {
+                return None;
+            }
+            if trimmed.len() != part.len() {
+                part.truncate(trimmed.len());
+            }
         }
         let path = Path::new(&part);
         let mut comps = path.components();
@@ -451,23 +571,35 @@ pub fn unique_dest_path(base_dir: &Path, rel: &Path) -> PathBuf {
 }
 
 pub(crate) fn dest_candidates(base_dir: &Path, rel: &Path) -> impl Iterator<Item = PathBuf> {
-    let candidate = base_dir.join(rel);
-    let parent = candidate.parent().unwrap_or(base_dir).to_path_buf();
-    let stem = candidate
+    let raw_candidate = base_dir.join(rel);
+    let parent = raw_candidate.parent().unwrap_or(base_dir).to_path_buf();
+    let stem = raw_candidate
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("file")
         .to_string();
-    let ext = candidate
+    let ext = raw_candidate
         .extension()
         .and_then(|e| e.to_str())
         .map(ToString::to_string);
-    let last_resort = parent.join(format!("{stem}-{}", unix_now_ms()));
+    let candidate = if raw_candidate
+        .file_name()
+        .is_some_and(|n| name_len(&n.to_string_lossy()) > MAX_NAME_LEN)
+    {
+        parent.join(fit_filename(&stem, "", ext.as_deref(), MAX_NAME_LEN))
+    } else {
+        raw_candidate
+    };
+    let ts_suffix = format!("-{}", unix_now_ms());
+    let last_resort = parent.join(fit_filename(
+        &stem,
+        &ts_suffix,
+        ext.as_deref(),
+        MAX_NAME_LEN,
+    ));
     let numbered = (2..10_000u32).map(move |n| {
-        parent.join(match ext.as_deref() {
-            Some(ext) if !ext.is_empty() => format!("{stem} ({n}).{ext}"),
-            _ => format!("{stem} ({n})"),
-        })
+        let suffix = format!(" ({n})");
+        parent.join(fit_filename(&stem, &suffix, ext.as_deref(), MAX_NAME_LEN))
     });
     std::iter::once(candidate)
         .chain(numbered)
@@ -580,6 +712,85 @@ mod tests {
             ("enp2s0", Ipv4Addr::new(169, 254, 1, 9)),
         ];
         assert_eq!(select_best_lan_ipv4(only_vpn), None);
+    }
+
+    #[test]
+    fn windows_adapters_that_carry_the_lan_address_are_used() {
+        let lan = Ipv4Addr::new(192, 168, 1, 5);
+        let internal = ("vEthernet (Internal)", Ipv4Addr::new(192, 168, 50, 1));
+        for name in ["Local Area Connection", "vEthernet (New Virtual Switch)"] {
+            assert_eq!(
+                select_best_lan_ipv4([(name, lan)]).as_deref(),
+                Some("192.168.1.5"),
+                "{name}"
+            );
+        }
+        for name in [
+            "vEthernet (Default Switch)",
+            "vEthernet (WSL (Hyper-V firewall))",
+        ] {
+            assert_eq!(select_best_lan_ipv4([(name, lan)]), None, "{name}");
+        }
+        let office = ("Local Area Connection", Ipv4Addr::new(10, 0, 0, 5));
+        assert_eq!(
+            select_best_lan_ipv4([internal, office]).as_deref(),
+            Some("10.0.0.5")
+        );
+    }
+
+    #[test]
+    fn long_utf8_names_and_numbered_collisions_stay_within_the_limit() {
+        let cyrillic = "я".repeat(140);
+        let raw = format!("{cyrillic}/{cyrillic}.txt");
+        let sanitized = sanitize_rel_path(&raw).expect("long path should be shortened");
+        let parts: Vec<&str> = sanitized
+            .components()
+            .map(|c| c.as_os_str().to_str().unwrap())
+            .collect();
+        assert_eq!(parts.len(), 2);
+        assert!(
+            name_len(parts[0]) <= MAX_NAME_LEN,
+            "dir: {}",
+            name_len(parts[0])
+        );
+        assert!(
+            name_len(parts[1]) <= MAX_NAME_LEN,
+            "file: {}",
+            name_len(parts[1])
+        );
+        assert!(parts[1].ends_with(".txt"), "{}", parts[1]);
+
+        let dir = std::env::temp_dir().join(format!(
+            "dropline-long-name-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let long_name = format!("{}.txt", "a".repeat(250));
+        let rel = Path::new(&long_name);
+        let first = unique_dest_path(&dir, rel);
+        assert!(name_len(first.file_name().unwrap().to_str().unwrap()) <= MAX_NAME_LEN);
+        std::fs::File::create_new(&first).unwrap();
+
+        let second = unique_dest_path(&dir, rel);
+        let second_name = second.file_name().unwrap().to_str().unwrap();
+        assert!(name_len(second_name) <= MAX_NAME_LEN, "{second_name}");
+        assert!(second_name.ends_with(" (2).txt"), "{second_name}");
+        std::fs::File::create_new(&second).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_keeps_names_of_up_to_255_utf16_units() {
+        let name = format!("{}.docx", "я".repeat(200));
+        assert_eq!(sanitize_rel_path(&name), Some(PathBuf::from(&name)));
+        let next = dest_candidates(Path::new("C:\\"), Path::new(&name)).nth(1);
+        let numbered = format!("{} (2).docx", "я".repeat(200));
+        assert_eq!(next, Some(Path::new("C:\\").join(numbered)));
+        let long = sanitize_rel_path(&"😀".repeat(200)).unwrap();
+        assert_eq!(name_len(long.to_str().unwrap()), 254);
     }
 
     #[cfg(unix)]

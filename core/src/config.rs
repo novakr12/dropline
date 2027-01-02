@@ -231,8 +231,49 @@ pub fn default_config_dir() -> PathBuf {
         .join("dropline")
 }
 
+/// Expand a leading `~` or `~/` to the user's home directory and require an absolute path.
+pub fn resolve_user_dir(raw: &str) -> Result<PathBuf, String> {
+    resolve_user_dir_with_home(raw, dirs::home_dir().as_deref())
+}
+
+fn resolve_user_dir_with_home(raw: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    let expanded = if trimmed == "~" {
+        home.map(Path::to_path_buf)
+            .ok_or_else(|| "Could not determine home directory".to_string())?
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| cfg!(windows).then(|| trimmed.strip_prefix("~\\")).flatten())
+    {
+        let base = home.ok_or_else(|| "Could not determine home directory".to_string())?;
+        if rest.is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(rest)
+        }
+    } else {
+        PathBuf::from(trimmed)
+    };
+    if !expanded.is_absolute() {
+        return Err("Enter a full folder path (or start with ~/)".to_string());
+    }
+    Ok(expanded)
+}
+
 pub fn load_config_from(dir: &Path) -> Config {
-    load_or_back_up(&dir.join("config.json")).unwrap_or_default()
+    let mut cfg: Config = load_or_back_up(&dir.join("config.json")).unwrap_or_default();
+    if cfg.device_name.trim().is_empty() {
+        cfg.device_name = default_hostname();
+    }
+    // Older versions saved a typed "~/..." as it was.
+    for dir in std::iter::once(&mut cfg.download_dir).chain(&mut cfg.photo_dir) {
+        if dir.starts_with("~")
+            && let Ok(full) = resolve_user_dir(&dir.to_string_lossy())
+        {
+            *dir = full;
+        }
+    }
+    cfg
 }
 
 fn load_or_back_up<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -497,5 +538,59 @@ mod tests {
                 save_dir("3"),
             ]
         );
+    }
+
+    #[test]
+    fn resolve_user_dir_expands_tilde_and_rejects_relative_paths() {
+        let home = Path::new("/home/alice");
+        assert_eq!(
+            resolve_user_dir_with_home("~", Some(home)),
+            Ok(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            resolve_user_dir_with_home(" ~/Downloads/Inbox ", Some(home)),
+            Ok(PathBuf::from("/home/alice/Downloads/Inbox"))
+        );
+        assert_eq!(
+            resolve_user_dir_with_home("/var/data/dropline", Some(home)),
+            Ok(PathBuf::from("/var/data/dropline"))
+        );
+        for bad in ["Downloads/Inbox", "./inbox", "~bob/Downloads"] {
+            assert!(
+                resolve_user_dir_with_home(bad, Some(home)).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+        assert!(resolve_user_dir_with_home("~/Downloads", None).is_err());
+    }
+
+    #[test]
+    fn empty_device_name_in_config_falls_back_to_hostname() {
+        let dir = std::env::temp_dir().join(format!(
+            "dropline-empty-name-{}-{}",
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"device_name":"   "}"#).unwrap();
+        let cfg = load_config_from(&dir);
+        assert!(!cfg.device_name.trim().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tilde_folders_saved_by_an_older_version_are_expanded() {
+        let home = dirs::home_dir().unwrap();
+        let dir = std::env::temp_dir().join(format!("dropline-tilde-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"download_dir":"~/Downloads/Inbox","photo_dir":"~/Pictures/x"}"#,
+        )
+        .unwrap();
+        let cfg = load_config_from(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(cfg.download_dir, home.join("Downloads/Inbox"));
+        assert_eq!(cfg.photo_dir, Some(home.join("Pictures/x")));
     }
 }

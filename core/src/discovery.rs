@@ -1,6 +1,6 @@
 use crate::protocol::{Envelope, read_envelope, write_envelope};
 use crate::tls::peer_cert_fingerprint;
-use crate::{LinkKind, MDNS_SERVICE_TYPE, OsKind, PeerEndpoint};
+use crate::{LinkKind, MDNS_SERVICE_TYPE, OsKind, PeerEndpoint, is_tailscale_ip};
 use mdns_sd::{Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
 use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
@@ -31,6 +31,8 @@ pub struct TailscalePeer {
 
 #[derive(Debug, Deserialize)]
 struct TsStatus {
+    #[serde(rename = "BackendState")]
+    backend_state: Option<String>,
     #[serde(rename = "Self")]
     self_node: Option<TsNode>,
     #[serde(rename = "Peer")]
@@ -84,6 +86,9 @@ pub async fn query_tailscale_status() -> Option<(TailscaleSelf, Vec<TailscalePee
     }
 
     let parsed: TsStatus = serde_json::from_slice(&output.stdout).ok()?;
+    if parsed.backend_state.is_some_and(|s| s != "Running") {
+        return None;
+    }
     let self_node = parsed.self_node?;
     let self_ip = pick_ipv4(self_node.tailscale_ips.as_deref());
     let ts_self = TailscaleSelf {
@@ -248,11 +253,10 @@ pub async fn connect_to_endpoints(
     let server_name =
         ServerName::try_from("dropline.local").map_err(|e| format!("server name: {e}"))?;
 
-    let has_fallback = sorted.len() > 1;
     let mut last_err = String::from("connection failed");
 
     for (idx, ep) in sorted.iter().enumerate() {
-        let timeout_ms = if ep.kind == LinkKind::Lan && has_fallback && idx == 0 {
+        let timeout_ms = if ep.kind == LinkKind::Lan && idx + 1 < sorted.len() {
             400
         } else {
             3000
@@ -275,6 +279,10 @@ pub async fn connect_to_endpoints(
             }
         };
         let _ = tcp.set_nodelay(true);
+        let link = match tcp.peer_addr() {
+            Ok(peer) if is_tailscale_ip(peer.ip()) => LinkKind::Tailscale,
+            _ => ep.kind,
+        };
 
         let tls = match tokio::time::timeout(
             Duration::from_secs(3),
@@ -298,7 +306,7 @@ pub async fn connect_to_endpoints(
             Ok(fp) if expected_fp.is_some_and(|want| !fp.eq_ignore_ascii_case(want)) => {
                 last_err = format!("{addr}: a different device answered");
             }
-            Ok(fp) => return Ok((tls, ep.kind, fp)),
+            Ok(fp) => return Ok((tls, link, fp)),
             Err(e) => {
                 last_err = e;
             }
