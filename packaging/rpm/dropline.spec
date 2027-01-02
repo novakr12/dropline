@@ -2,7 +2,7 @@
 %global _lto_cflags %{nil}
 
 Name:           dropline
-Version:        0.1.24
+Version:        0.1.25
 Release:        1%{?dist}
 Summary:        Local-first LAN and Tailscale file drop and clipboard sync
 
@@ -87,6 +87,9 @@ desktop-file-validate \
 %{_datadir}/icons/hicolor/scalable/apps/io.github.novakr12.Dropline.svg
 
 %changelog
+* Sat Jan 02 2027 novakr12 <novakr12@users.noreply.github.com> - 0.1.25-1
+- Bug fixes and hardening across transfers, clipboard sync, peer discovery, and packaging
+
 * Tue Dec 29 2026 novakr12 <novakr12@users.noreply.github.com> - 0.1.24-1
 - Queued transfers continue after one fails
 
